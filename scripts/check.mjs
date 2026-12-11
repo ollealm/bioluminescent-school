@@ -32,6 +32,7 @@ async function openSchool(t, backend, { touch = false, query = "", reducedMotion
   page.on("pageerror", (e) => errors.push(e.message));
   page.on("console", (m) => {
     if (m.type() === "error") errors.push(m.text());
+    if (m.type() === "warning" && m.text().startsWith("[webgpu]")) t.diagnostic(m.text());
   });
   t.after(async () => {
     await page.close();
@@ -53,7 +54,7 @@ async function openSchool(t, backend, { touch = false, query = "", reducedMotion
 for (const backend of ["gpu", "cpu"]) {
   test(`${backend} steps through all moods and releases touches without breaking mouse hover`, async (t) => {
     const page = await openSchool(t, backend, { touch: true, query: "&count=1000" });
-    const result = await page.evaluate(async () => {
+    const result = await page.evaluate(async (software) => {
       const moods = [];
       for (const name of swarm.moodNames) {
         swarm.forceMood(name);
@@ -67,27 +68,32 @@ for (const backend of ["gpu", "cpu"]) {
       const canvas = document.querySelector("canvas");
       const { width, height } = canvas;
       const visible = (pixels) => pixels.some((v, i) => i % 4 === 3 && v > 16);
-      if (swarm.readState) {
-        // Read the actual tonemapped texture. A synchronous WebGPU → 2D
-        // canvas copy can return a blank frame on the headless Linux runner.
+      if (software && swarm.readState) {
+        // SwiftShader can lose the device presenting to a headless Linux
+        // canvas. Run both render passes into a GPU texture of the same
+        // size and format, and read it back without the browser compositor.
         const ctx = canvas.getContext("webgpu");
-        const config = ctx.getConfiguration();
-        const { device } = config;
-        ctx.configure({ ...config, usage: config.usage | GPUTextureUsage.COPY_SRC });
+        const { device, format } = ctx.getConfiguration();
+        const texture = device.createTexture({
+          size: { width, height }, format,
+          usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.COPY_SRC,
+        });
         const bytesPerRow = Math.ceil(width * 4 / 256) * 256;
         const buffer = device.createBuffer({
           size: bytesPerRow * height,
           usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ,
         });
         try {
+          ctx.getCurrentTexture = () => texture;
           window.__render();
           const encoder = device.createCommandEncoder();
-          encoder.copyTextureToBuffer({ texture: ctx.getCurrentTexture() },
-            { buffer, bytesPerRow }, { width, height });
+          encoder.copyTextureToBuffer({ texture }, { buffer, bytesPerRow }, { width, height });
           device.queue.submit([encoder.finish()]);
           await buffer.mapAsync(GPUMapMode.READ);
           return { moods, visible: visible(new Uint8Array(buffer.getMappedRange())) };
         } finally {
+          delete ctx.getCurrentTexture;
+          texture.destroy();
           buffer.destroy();
         }
       }
@@ -95,7 +101,7 @@ for (const backend of ["gpu", "cpu"]) {
       const ctx = new OffscreenCanvas(width, height).getContext("2d");
       ctx.drawImage(canvas, 0, 0);
       return { moods, visible: visible(ctx.getImageData(0, 0, width, height).data) };
-    });
+    }, !!process.env.CI);
     assert.deepEqual(result.moods, ["cruise", "turn", "mill", "hover", "startle", "contract"]);
     assert.ok(result.visible);
     await page.touchscreen.tap(400, 250);
