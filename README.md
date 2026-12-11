@@ -36,7 +36,7 @@ npm run build      # static bundle in dist/
 The package ships as TypeScript source, for Vite. Install it from a tag:
 
 ```
-npm install github:ollealm/bioluminescent-school#v4.1.0
+npm install github:ollealm/bioluminescent-school#v4.6.0
 ```
 
 ```ts
