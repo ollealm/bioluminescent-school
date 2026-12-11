@@ -1,6 +1,6 @@
 import { DevPanel } from "./DevPanel";
 import { installDiagnostics, type Diagnostics } from "./diagnostics";
-import { installFeelSwitcher, type FeelSwitcher } from "./feel";
+import { initialFeel, installFeelSwitcher, type FeelSwitcher } from "./feel";
 import { cpuSpec, FramePacer, gpuSpec, makeGovernor, type Governor, type GovernorSpec } from "./governor";
 import type { ProfileOptions, StageReport } from "./gpu/profile";
 import type { FilmstripOptions } from "./review";
@@ -184,6 +184,7 @@ async function mountBackend(
   let countMax = 100000;
   let count = 0;
   let detail = "";
+  const initial = carry ?? initialFeel();
 
   if (!tryGpu) cpuReason = "GPU device lost twice";
   if (tryGpu) {
@@ -192,7 +193,7 @@ async function mountBackend(
       try {
         const { createGpuApp } = await import("./gpu/GpuSwarm");
         count = carry?.count || countOverride || GPU_COUNT;
-        const gpuApp = await createGpuApp(app, adapter, count);
+        const gpuApp = await createGpuApp(app, adapter, count, initial.params);
         gpuApp.lost.then(onDeviceLost);
         Object.assign(window as object, { __gpuDevice: gpuApp.device });
         application = gpuApp;
@@ -211,7 +212,8 @@ async function mountBackend(
     countMax = 8000;
     // Allocated to the slider's range, so neither the slider nor the
     // governor ever respawns the school.
-    const cpuApp = createCpuApp(app, count, countMax);
+    const { count: _count, ...cpuParams } = initial.cpu ?? {};
+    const cpuApp = createCpuApp(app, count, countMax, { ...initial.params, ...cpuParams });
     application = cpuApp;
     governorSpec = cpuSpec(cpuApp);
     label = "cpu·three";

@@ -1,5 +1,5 @@
 import * as THREE from "three";
-import { GPU_TUNING } from "../params";
+import { GPU_TUNING, type SwarmParams } from "../params";
 import { ParticleSystem } from "./ParticleSystem";
 import type { SwarmSystem } from "../system";
 
@@ -59,6 +59,7 @@ export function createCpuApp(
   container: HTMLElement,
   count: number,
   capacity = count,
+  initial?: Partial<SwarmParams>,
 ): CpuApp {
   const renderer = new THREE.WebGLRenderer({
     // MSAA does nothing for point sprites (a frozen frame renders
@@ -82,7 +83,7 @@ export function createCpuApp(
   );
   camera.position.set(0, 0, 26);
 
-  const system = new ParticleSystem(scene, { camera, count, capacity });
+  const system = new ParticleSystem(scene, { camera, count, capacity, initial });
 
   // WebGL2 renders to (and blends into) RGBA16F with either extension.
   const hdrOk =

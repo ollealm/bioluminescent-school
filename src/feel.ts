@@ -40,6 +40,12 @@ export const FEEL_NAMES: string[] = Object.keys(FEELS).sort((a, b) =>
 /** The feel a plain visit boots into on both backends: the one shipped on olle.work. */
 export const DEFAULT_FEEL = "olle-work";
 
+/** The spawn needs the chosen feel before the panel and switcher exist. */
+export function initialFeel(): Snapshot {
+  const name = new URLSearchParams(location.search).get("feel");
+  return FEELS[name && isFeel(name) ? name : DEFAULT_FEEL];
+}
+
 /** The CPU fallback has no GPU state readback; that is how it is told apart. */
 function isCpu(system: SwarmSystem): boolean {
   return typeof (system as unknown as { readState?: unknown }).readState !== "function";

@@ -31,6 +31,7 @@ export const MOTION_KEYS: (keyof SwarmParams)[] = [
   "tempo",
   "startle",
   "gait",
+  "swim",
   "collapse",
   "shape",
   "herd",

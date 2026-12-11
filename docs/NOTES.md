@@ -401,6 +401,32 @@ more I click. Then more fish don't need to come."*
 
 The CPU fallback still answers a click with the burst.
 
+### Round eleven — swimming through a bend
+
+`olle-work` enables `swim` on both backends. Set *Swimming* to 0 in the
+panel to compare the previous motion on the same live school. Older feels
+and the motion presets default to 0.
+
+The opening school is partway through a bend. It starts with a fuller
+front and a narrower tail, with each fish moving along the local tangent.
+Portrait screens favor an initial run along the long axis. After that the
+director can take the school anywhere.
+
+The previous turn front followed a single fish. When that fish broke away,
+the front could miss the rest of the school or cross a fish twice. Now a
+turn starts at the inside shoulder and each fish takes its delay from its
+distance to that point at launch. Once the wave arrives, the fish rounds
+the bend over 0.85 s. The turn uses the flock's otherwise idle mode timer,
+so no extra GPU buffer or readback is needed. A moving fish gives nearby
+fish ahead more weight in alignment. Alarm, separation and flash still
+reach it from every direction.
+
+A stroke now delivers its thrust over several frames. Each step takes the
+difference of the cumulative thrust curve at its two endpoints, so the
+impulse survives a change in frame rate. The glow follows the stroke's
+crest. As a fish picks up speed, its light narrows and tapers along its
+projected motion. Small sprites keep more width to avoid shimmering.
+
 ## 3. The CPU port
 
 Olle found the no-WebGPU path was used more than expected and wanted it to

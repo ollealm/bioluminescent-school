@@ -18,6 +18,7 @@ import {
   type PresetCategory,
 } from "../presets";
 import { SNAPSHOT_VERSION, type Snapshot, type SwarmSystem } from "../system";
+import { initialHeading, startSwimming, turnArc, turnOrigin } from "../swim";
 
 // Behavioral modes (per particle)
 const FLOCK = 0;
@@ -191,6 +192,8 @@ function detectMobile(): boolean {
 }
 
 export interface ParticleSystemOptions {
+  /** Feel parameters needed to place the very first school. */
+  initial?: Partial<SwarmParams>;
   /** Camera used to project the pointer onto the swarm plane. */
   camera?: THREE.PerspectiveCamera;
   /** Particle count. Defaults to 2600 desktop / 1400 mobile. */
@@ -371,6 +374,7 @@ export class ParticleSystem implements SwarmSystem {
   private turnIndex = 0;
   private turnRadius = 0;
   private turnActive = 0;
+  private arc = 0;
   /** An alarm collapse waiting for a running turn to finish. */
   private alarmPending = false;
   /** Consecutive turns (through cruise) since another mood; capped at 2. */
@@ -414,12 +418,12 @@ export class ParticleSystem implements SwarmSystem {
         ? window.innerWidth / Math.max(1, window.innerHeight)
         : 1;
 
-    this.params = { ...DEFAULT_PARAMS };
+    this.params = { ...DEFAULT_PARAMS, ...options.initial };
     this.paletteName = "emerald";
     this.styleName = "glow";
 
     // Random initial heading so every load starts differently.
-    const a = Math.random() * Math.PI * 2;
+    const a = initialHeading(this.aspect, this.params.swim);
     this.headX = Math.cos(a);
     this.headY = Math.sin(a);
     this.headZ = 0;
@@ -607,6 +611,8 @@ export class ParticleSystem implements SwarmSystem {
       uniform float uTwinkle;
       uniform float uStretch;
       uniform float uFlashSize;
+      uniform float uSwim;
+      uniform int uStyle;
 
       varying vec3 vColor;
       varying float vEnergy;
@@ -616,6 +622,7 @@ export class ParticleSystem implements SwarmSystem {
       varying float vFade;
       varying vec2 vDir;
       varying float vStretch;
+      varying float vTaper;
 
       void main() {
         vColor = color;
@@ -634,14 +641,20 @@ export class ParticleSystem implements SwarmSystem {
         // Fast particles render as streaks along their motion; still ones
         // stay round motes.
         vec3 vv = (modelViewMatrix * vec4(aVel, 0.0)).xyz;
-        float sp = length(vv.xy);
-        float st = 1.0 + uStretch * min(sp * 0.16, 1.7);
-        vDir = sp > 0.001 ? vv.xy / sp : vec2(1.0, 0.0);
-        vStretch = st;
-
-        // uFlashSize: how much a lit fish swells (v3 hard-coded 0.45).
+        bool swimming = uSwim > 0.5 && uStyle == 0;
+        vec2 motion = vv.xy;
+        if (swimming) motion += mv.xy * (vv.z / max(-mv.z, 0.1));
+        float sp = length(motion);
         float size = aSize * uSize * (1.0 + aEnergy * uFlashSize) * (0.72 + 0.28 * tw);
-        gl_PointSize = size * uDpr * (340.0 / -mv.z) * st;
+        float basePx = size * uDpr * (340.0 / -mv.z);
+        vTaper = swimming ? min(1.0, uStretch * 2.0) * smoothstep(0.15, 1.65, sp)
+          * smoothstep(3.0, 7.0, basePx) * ${GPU_TUNING.swimTaper} : 0.0;
+        float slender = 1.0 + 0.68 * vTaper;
+        float st = (1.0 + uStretch * min(sp * 0.16, 1.7)) * slender;
+        vDir = sp > 0.001 ? motion / sp : vec2(1.0, 0.0);
+        vStretch = st * slender;
+
+        gl_PointSize = basePx * st;
         gl_Position = projectionMatrix * mv;
       }
     `;
@@ -662,15 +675,21 @@ export class ParticleSystem implements SwarmSystem {
       varying float vFade;
       varying vec2 vDir;
       varying float vStretch;
+      varying float vTaper;
 
       void main() {
         vec2 uvc = gl_PointCoord - 0.5;
+        // Point coordinates run down from the top, view velocity runs up.
+        if (vTaper > 0.0) uvc.y = -uvc.y;
         // Rotate into the swim frame and compress the across-axis: the
         // sprite becomes a streak along the direction of motion.
         vec2 pr = vec2(
           dot(uvc, vDir),
           (uvc.x * vDir.y - uvc.y * vDir.x) * vStretch
         );
+        float x = pr.x - 0.08 * vTaper;
+        pr = vec2(x * (1.0 + vTaper * clamp(2.0 * x, -0.2, 0.4)),
+          pr.y * (1.0 + vTaper * (max(-2.0 * x, 0.0) - 0.1)));
         float d = length(pr) * 2.0;
         if (d > 1.0) discard;
 
@@ -722,6 +741,7 @@ export class ParticleSystem implements SwarmSystem {
         uDpr: { value: dpr },
         uTwinkle: { value: this.params.twinkle },
         uStretch: { value: this.params.stretch },
+        uSwim: { value: this.params.swim },
         uFlashSize: { value: this.params.flashSize },
         uMotionGlow: { value: this.params.motionGlow },
         uStyle: { value: 0 },
@@ -834,6 +854,9 @@ export class ParticleSystem implements SwarmSystem {
       this.gaitClock[i] = Math.random() * 1.5;
     }
 
+    if (this.params.swim) {
+      startSwimming(positions, this.vel, 3, 0, this.params, this.headX, this.headY);
+    }
     this.geometry = new THREE.BufferGeometry();
     this.geometry.setAttribute("position", new THREE.BufferAttribute(positions, 3));
     this.geometry.setAttribute("color", new THREE.BufferAttribute(colors, 3));
@@ -1324,8 +1347,10 @@ export class ParticleSystem implements SwarmSystem {
         const leader = (Math.random() * this.count) | 0;
         this.turnIndex = leader;
         this.turnRadius = 0;
-        this.turnActive = 1;
-        this.seedTurnVanguard(leader);
+        this.turnActive = P.swim ? 0 : 1;
+        this.arc = turnArc(this.turnOldX, this.turnOldY, this.headX, this.headY, 0);
+        if (P.swim) this.seedBankingTurn();
+        else this.seedTurnVanguard(leader);
         break;
       }
       case M_MILL:
@@ -1460,6 +1485,22 @@ export class ParticleSystem implements SwarmSystem {
       this.vel[i * 3 + 1] += this.headY * dart;
       this.vel[i * 3 + 2] += this.headZ * dart * 0.6;
       this.gaitClock[i] = 0;
+    }
+  }
+
+  /** One arrival time per flock member, fixed at the start of the bend.
+   * FLOCK has no expiry, so its timer is free until it changes mode. */
+  private seedBankingTurn(): void {
+    const [x, y, z] = turnOrigin(
+      this.centroidX, this.centroidY, this.centroidZ, this.rmsRadius,
+      this.turnOldX, this.turnOldY, this.arc,
+    );
+    for (let i = 0; i < this.count; i++) {
+      if (this.mode[i] !== FLOCK) continue;
+      const d = Math.hypot(this.pos[i * 3] - x, this.pos[i * 3 + 1] - y, this.pos[i * 3 + 2] - z);
+      const lag = Math.max(0, Math.min(2.4 * this.rmsRadius, d - 1.2 + 0.8 * (this.seeds[i] - 0.5)));
+      this.modeTimer[i] = GPU_TUNING.turnArcSeconds + lag / GPU_TUNING.turnWaveSpeed;
+      if (lag < 0.5) this.gaitClock[i] = GPU_TUNING.strokeDuration + 0.24 * this.seeds[i];
     }
   }
 
@@ -1973,6 +2014,7 @@ export class ParticleSystem implements SwarmSystem {
   private nbAlnX = 0;
   private nbAlnY = 0;
   private nbAlnZ = 0;
+  private nbAlnWeight = 0;
   private nbFound = 0;
   private nbContagion = 0;
   private nbBestJ = -1;
@@ -2270,7 +2312,8 @@ export class ParticleSystem implements SwarmSystem {
     // fish) reaches a fish it keeps the old heading, so the turn is led by
     // a small group and spreads by alignment. Last frame's leader position.
     const pos = this.pos;
-    const turnOn = this.turnActive > 0 && this.turnIndex < this.count;
+    this.arc = turnArc(this.turnOldX, this.turnOldY, this.headX, this.headY, this.arc);
+    const turnOn = !P.swim && this.turnActive > 0 && this.turnIndex < this.count;
     this.frTurnOn = turnOn ? 1 : 0;
     this.frTcx = turnOn ? pos[this.turnIndex * 3] : 0;
     this.frTcy = turnOn ? pos[this.turnIndex * 3 + 1] : 0;
@@ -2343,7 +2386,18 @@ export class ParticleSystem implements SwarmSystem {
     this.curSeed = this.seeds[i];
 
     let mhX = this.frHeadX, mhY = this.frHeadY, mhZ = this.frHeadZ;
-    if (this.frTurnOn === 1) {
+    if (this.curMode === FLOCK && !this.params.swim) this.modeTimer[i] = 0;
+    if (this.params.swim && this.curMode === FLOCK && this.modeTimer[i] > 0) {
+      const remaining = Math.max(0, this.modeTimer[i] - this.frDt);
+      this.modeTimer[i] = remaining;
+      const t = 1 - smoothstep(0, GPU_TUNING.turnArcSeconds, remaining);
+      const c = Math.cos(t * this.arc), s = Math.sin(t * this.arc);
+      mhX = this.frOldHX * c - this.frOldHY * s;
+      mhY = this.frOldHY * c + this.frOldHX * s;
+      mhZ = this.frOldHZ + (mhZ - this.frOldHZ) * t;
+      const len = Math.sqrt(mhX * mhX + mhY * mhY + mhZ * mhZ) || 1;
+      mhX /= len; mhY /= len; mhZ /= len;
+    } else if (this.frTurnOn === 1) {
       const ddx = x - this.frTcx;
       const ddy = y - this.frTcy;
       const ddz = z - this.frTcz;
@@ -2456,6 +2510,10 @@ export class ParticleSystem implements SwarmSystem {
     let sepX = 0, sepY = 0, sepZ = 0;
     let cohX = 0, cohY = 0, cohZ = 0;
     let alnX = 0, alnY = 0, alnZ = 0;
+    let alnWeight = 0;
+    const swim = this.params.swim;
+    const vx = this.curVX, vy = this.curVY, vz = this.curVZ;
+    const speed = Math.max(0.8, Math.sqrt(vx * vx + vy * vy + vz * vz));
     let found = 0;
     let contagion = 0;
     let bestJ = -1; // strongest glowing neighbor — its cascade is inherited
@@ -2479,9 +2537,15 @@ export class ParticleSystem implements SwarmSystem {
       cohX += posPrev[j3];
       cohY += posPrev[j3 + 1];
       cohZ += posPrev[j3 + 2];
-      alnX += velPrev[j3];
-      alnY += velPrev[j3 + 1];
-      alnZ += velPrev[j3 + 2];
+      // Only alignment favors nearby fish ahead. Keep separation,
+      // cohesion, fear and the flash cascade sensitive on all sides.
+      const attention = swim
+        ? (1 + 0.8 * (vx * dx + vy * dy + vz * dz) / (speed * d)) * (1 - 0.65 * d / perception)
+        : 1;
+      alnX += velPrev[j3] * attention;
+      alnY += velPrev[j3 + 1] * attention;
+      alnZ += velPrev[j3 + 2] * attention;
+      alnWeight += attention;
       found++;
 
       if (energyPrev[j] > TUNING.contagiousAbove) {
@@ -2510,6 +2574,7 @@ export class ParticleSystem implements SwarmSystem {
     this.nbAlnX = alnX;
     this.nbAlnY = alnY;
     this.nbAlnZ = alnZ;
+    this.nbAlnWeight = alnWeight;
     this.nbFound = found;
     this.nbContagion = contagion;
     this.nbBestJ = bestJ;
@@ -2725,7 +2790,8 @@ export class ParticleSystem implements SwarmSystem {
       // Shape: anisotropic before arrival damping, so damping still
       // governs the body and the stretch is a gain, not a spring.
       if (shape >= 0.001) {
-        shapeAniso(tx, ty, tz, this.frHeadX, this.frHeadY, this.frHeadZ, shape);
+        if (P.swim) shapeAniso(tx, ty, tz, this.curMhX, this.curMhY, this.curMhZ, shape);
+        else shapeAniso(tx, ty, tz, this.frHeadX, this.frHeadY, this.frHeadZ, shape);
         tx = ANISO[0]; ty = ANISO[1]; tz = ANISO[2];
       }
       let tl = Math.sqrt(tx * tx + ty * ty + tz * tz);
@@ -2760,9 +2826,9 @@ export class ParticleSystem implements SwarmSystem {
     // Alignment — match the neighbors' heading at their actual pace
     // (normalizing to maxSpeed would make an idle swarm race around).
     // Every mode, so a wander group swims as one body.
-    let mx = this.nbAlnX / found;
-    let my = this.nbAlnY / found;
-    let mz = this.nbAlnZ / found;
+    let mx = this.nbAlnX / this.nbAlnWeight;
+    let my = this.nbAlnY / this.nbAlnWeight;
+    let mz = this.nbAlnZ / this.nbAlnWeight;
     const ml = Math.sqrt(mx * mx + my * my + mz * mz);
     if (ml > 1e-5) {
       const match = Math.min(maxSpeed, ml * 1.15);
@@ -2903,6 +2969,7 @@ export class ParticleSystem implements SwarmSystem {
       // Release at the rim — arriving at dead center would clump it.
       if (hd < P.containRadius * 0.95 || modeTimer[i] <= 0) {
         this.mode[i] = FLOCK;
+        modeTimer[i] = 0;
         // A soft rejoining glow (below the contagion threshold).
         if (this.energy[i] < 0.5) this.energy[i] = 0.5;
       }
@@ -2929,7 +2996,8 @@ export class ParticleSystem implements SwarmSystem {
     // The resting body elongates too: same anisotropy on the anchor.
     const shape = this.frShape;
     if (shape >= 0.001) {
-      shapeAniso(anX, anY, anZ, this.frHeadX, this.frHeadY, this.frHeadZ, shape);
+      if (P.swim) shapeAniso(anX, anY, anZ, this.curMhX, this.curMhY, this.curMhZ, shape);
+      else shapeAniso(anX, anY, anZ, this.frHeadX, this.frHeadY, this.frHeadZ, shape);
       anX = ANISO[0]; anY = ANISO[1]; anZ = ANISO[2];
     }
     ax += anX + this.frReCenterX;
@@ -2948,9 +3016,17 @@ export class ParticleSystem implements SwarmSystem {
       if (hdc > 0.3) {
         const rel = Math.min(2, hdc / Math.max(1, P.containRadius * 0.8));
         const g = (herd * herdGain * 12 * rel * rel) / hdc;
-        ax += hvx * g;
-        ay += hvy * g;
-        az += hvz * g;
+        if (P.swim) {
+          const run = shape * smoothstep(0.3, 0.85, this.frDirSpeed) * (1 - this.curFear);
+          shapeAniso(hvx, hvy, hvz, this.curMhX, this.curMhY, this.curMhZ, run);
+          ax += ANISO[0] * g;
+          ay += ANISO[1] * g;
+          az += ANISO[2] * g;
+        } else {
+          ax += hvx * g;
+          ay += hvy * g;
+          az += hvz * g;
+        }
       }
       // An alarm collapse lifts the speed cap so the rush in is
       // visible. Nothing at herdGain 1 (every mood but contract).
@@ -3213,9 +3289,19 @@ export class ParticleSystem implements SwarmSystem {
     const P = this.params;
     if (P.gait > 0.01) {
       const gaitClock = this.gaitClock;
+      const before = gaitClock[i];
       gaitClock[i] -= this.frDt * this.frGaitRate;
+      const after = gaitClock[i];
+      const duration = GPU_TUNING.strokeDuration;
+      // Integrate the thrust curve over this step, carrying any overshoot
+      // into the next coast so the pace is independent of frame rate.
+      const stroke = P.swim
+        ? smoothstep(0, duration, before) - smoothstep(0, duration, after)
+        : after <= 0 ? 1 : 0;
       if (gaitClock[i] <= 0) {
-        gaitClock[i] = 0.35 + Math.random() * 1.1;
+        gaitClock[i] = 0.35 + Math.random() * 1.1 + (P.swim ? after : 0);
+      }
+      if (stroke > 0) {
         // Thrust along current motion, blended with the fish's heading
         // (the turn wave's, so fish the front hasn't reached don't get
         // thrust onto the new heading early).
@@ -3235,14 +3321,16 @@ export class ParticleSystem implements SwarmSystem {
         const imp =
           P.gait * this.curSpdF * (0.4 + dirSpeed * 0.9 + this.curFear * 0.7) *
           this.frMaxSpeedBase * 0.34;
-        vx += (dxT / dl) * imp;
-        vy += (dyT / dl) * imp;
-        vz += (dzT / dl) * imp * 0.7;
+        vx += (dxT / dl) * imp * stroke;
+        vy += (dyT / dl) * imp * stroke;
+        vz += (dzT / dl) * imp * stroke * 0.7;
         this.curVX = vx;
         this.curVY = vy;
         this.curVZ = vz;
-        const glow = this.glow;
-        if (imp > 0.35 && glow[i] < imp * 0.5) glow[i] = imp * 0.5;
+        const crest = before > 0.5 * duration && after <= 0.5 * duration;
+        if (imp > 0.35 && (!P.swim || crest)) {
+          this.glow[i] = Math.max(this.glow[i], imp * (P.swim ? 0.32 : 0.5));
+        }
       }
     }
   }
@@ -3353,6 +3441,7 @@ export class ParticleSystem implements SwarmSystem {
     u.uFlashBright.value = P.flashBrightness;
     u.uTwinkle.value = P.twinkle;
     u.uStretch.value = P.stretch;
+    u.uSwim.value = P.swim ? 1 : 0;
     u.uFlashSize.value = P.flashSize ?? 0.45;
     u.uMotionGlow.value = P.motionGlow;
 

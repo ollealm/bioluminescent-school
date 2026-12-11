@@ -19,6 +19,7 @@
     "tempo": 1.8,
     "startle": 0.4,
     "gait": 1.0,
+    "swim": 1,
     "flowStrength": 1.0,
     "flowScale": 0.09,
     "swirl": 0.45,

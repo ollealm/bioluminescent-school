@@ -41,9 +41,7 @@ import { GPU_TUNING, TUNING } from "../params";
  *                                        head. Lure notice wave: radius
  *                                        (< 0 = no wave) and recruits wanted)
  *   U[22] spark.xyz, sparkRadius         (the click's light; 0 = no spark)
- *   U[23] lureNear, lureStill, 0, 0     (lure standoff scale: 1 off the
- *                                        school, less at its core; still 1 =
- *                                        the cursor hasn't left the click)
+ *   U[23] lureNear, lureStill, swim, turnArc (signed rotation in radians)
  */
 
 /** Uniform array length in vec4s (96 floats). Shared with GpuSwarm.ts. */
@@ -659,6 +657,7 @@ fn simStep(@builtin(global_invocation_id) gid: vec3u) {
   let turnR = U[20].w;
   let turnIdx = u32(U[21].x);
   let turnOn = U[21].y > 0.5 && turnIdx < n;
+  let swim = U[23].z > 0.5;
   let lureP = U[19].xyz;
   let lureInterest = U[19].w;
   let lureWaveR = U[21].z;
@@ -694,12 +693,10 @@ fn simStep(@builtin(global_invocation_id) gid: vec3u) {
   let social = st.traits.y;
   let seed = st.traits.z;
 
-  // The turn wave: until the front (a sphere growing from the vanguard
-  // fish) reaches this fish it keeps willing the old heading, so the turn
-  // is led by a small group and spreads by alignment instead of snapping
-  // the whole school at once. Outside a turn myHead == head.
+  // The original wave follows one fish. Swimming uses a delay fixed at
+  // the start of the bend, below, so a fish cannot cross the front twice.
   var myHead = head;
-  if (turnOn) {
+  if (!swim && turnOn) {
     let tc = dynIn[turnIdx].pe.xyz;
     if (distance(pos, tc) > turnR) { myHead = turnOld; }
   }
@@ -744,6 +741,17 @@ fn simStep(@builtin(global_invocation_id) gid: vec3u) {
         }
       }
       case EV_VANGUARD: {
+        if (swim) {
+          if (mode == FLOCK) {
+            // The leading shoulder takes a stroke first. Everyone else
+            // follows in order, even if a leader peels off to wander.
+            let d = distance(pos, E.center.xyz);
+            let lag = clamp(d - 1.2 + 0.8 * (seed - 0.5), 0.0, 2.4 * E.center.w);
+            modeTimer = ${GPU_TUNING.turnArcSeconds} + lag / ${GPU_TUNING.turnWaveSpeed};
+            if (lag < 0.5) { gaitClock = ${GPU_TUNING.strokeDuration} + 0.24 * seed; }
+          }
+          break;
+        }
         // A ragged pocket, not a disc: per-fish radius jitter and a soft
         // falloff. A hard 3.5 u sphere darting and glowing together read
         // as "a perfect circle turning" once the school became a sheet.
@@ -868,6 +876,18 @@ fn simStep(@builtin(global_invocation_id) gid: vec3u) {
     }
   }
 
+  // FLOCK has no expiry, so its mode timer holds time until the end of
+  // this turn. Interpolate angle (not velocity) to swim through a U-turn.
+  if (mode == FLOCK && !swim) { modeTimer = 0.0; }
+  if (swim && mode == FLOCK && modeTimer > 0.0) {
+    modeTimer = max(0.0, modeTimer - dt);
+    let t = 1.0 - smoothstep(0.0, ${GPU_TUNING.turnArcSeconds}, modeTimer);
+    let a = t * U[23].w;
+    let xy = turnOld.xy * cos(a) + vec2f(-turnOld.y, turnOld.x) * sin(a);
+    myHead = normalize(vec3f(xy, mix(turnOld.z, head.z, t)));
+  }
+  let shapeHead = select(head, myHead, swim);
+
   // ---- The lure: the click's notice wave makes a few fish curious ----
   // Each fish's threshold is static, so the same fish stay curious while
   // the interest holds and drop out one by one as it fades.
@@ -905,6 +925,10 @@ fn simStep(@builtin(global_invocation_id) gid: vec3u) {
   var hardPush = vec3f(0.0);
   var coh = vec3f(0.0);
   var aln = vec3f(0.0);
+  var alnWeight = 0.0;
+  // A moving fish follows its near neighbors ahead most closely. A
+  // resting fish listens all around. Separation and alarm stay omnidirectional.
+  let forward = vel / max(length(vel), 0.8);
   var found = 0u;
   var contagion = 0.0;
   var bestJ = -1;
@@ -1008,7 +1032,12 @@ fn simStep(@builtin(global_invocation_id) gid: vec3u) {
     }
     if (!shunLured || (flagsMode(selfB[j].s2.w) == LURE) == iLured) {
       coh += jd.pe.xyz;
-      aln += jd.vf.xyz;
+      var attention = 1.0;
+      if (swim) {
+        attention = (1.0 + 0.8 * dot(forward, d3) / dist) * (1.0 - 0.65 * dist / perception);
+      }
+      aln += jd.vf.xyz * attention;
+      alnWeight += attention;
       found++;
     }
 
@@ -1234,7 +1263,7 @@ fn simStep(@builtin(global_invocation_id) gid: vec3u) {
       // Anisotropic cohesion (shape > 0): before arrival damping, so the
       // damping still governs the body and the stretch is a gain, not a
       // spring. Uniform branch - free at shape 0.
-      if (shape >= 0.001) { t = shapeAniso(t, head, shape); }
+      if (shape >= 0.001) { t = shapeAniso(t, shapeHead, shape); }
       let tl = length(t);
       if (tl > 1e-5) {
         let arrive = maxSpeed * min(1.0, tl / arriveR);
@@ -1255,7 +1284,7 @@ fn simStep(@builtin(global_invocation_id) gid: vec3u) {
     {
       // Alignment — match neighbors' *actual* pace (HANDOFF §4.2). Every
       // mode now, so a wander group swims as one body.
-      var mv = aln / f32(found);
+      var mv = aln / alnWeight;
       let ml = length(mv);
       if (ml > 1e-5) {
         let matchSp = min(maxSpeed, ml * 1.15);
@@ -1314,7 +1343,7 @@ fn simStep(@builtin(global_invocation_id) gid: vec3u) {
     let reCenter = (roam - cen) * 0.22;
     // The resting body elongates too: same anisotropy on the soft anchor.
     var anchor = -h * 0.02;
-    if (shape >= 0.001) { anchor = shapeAniso(anchor, head, shape); }
+    if (shape >= 0.001) { anchor = shapeAniso(anchor, shapeHead, shape); }
     acc += anchor + reCenter;
     // Selfish herd: every fish wants deeper into the school. rel² makes
     // edge fish rush and core fish idle. No arrival damping on purpose:
@@ -1325,7 +1354,14 @@ fn simStep(@builtin(global_invocation_id) gid: vec3u) {
       let hdc = length(hv);
       if (hdc > 0.3) {
         let rel = min(2.0, hdc / max(1.0, containRadius * 0.8));
-        acc += (hv / hdc) * (herd * herdGain * 12.0 * rel * rel);
+        var pull = hv / hdc;
+        if (swim) {
+          // Close ranks across the line of travel. Let the tail stream
+          // out on a run, and pack back in on a stop or alarm.
+          let run = shape * smoothstep(0.3, 0.85, dirSpeed) * (1.0 - fearI);
+          pull = shapeAniso(pull, myHead, run);
+        }
+        acc += pull * (herd * herdGain * 12.0 * rel * rel);
       }
       // An alarm collapse lifts the speed cap so the rush in is visible.
       // Adds nothing at herdGain 1 (every mood but contract).
@@ -1387,6 +1423,7 @@ fn simStep(@builtin(global_invocation_id) gid: vec3u) {
     // Release at the rim — arriving at dead center would clump it.
     if (hd < containRadius * 0.95 || modeTimer <= 0.0) {
       mode = FLOCK;
+      modeTimer = 0.0;
       // A soft rejoining glow (below the contagion threshold).
       if (energy < 0.5) { energy = 0.5; }
     }
@@ -1515,9 +1552,20 @@ fn simStep(@builtin(global_invocation_id) gid: vec3u) {
 
   // ---- Burst-and-glide gait: thrust, then coast ----
   if (gaitP > 0.01) {
+    let before = gaitClock;
     gaitClock -= dt * gaitRate;
+    // Difference of cumulative thrust at the frame boundaries: the
+    // stroke delivers the same impulse at 30, 60 or 120 Hz.
+    let duration = ${GPU_TUNING.strokeDuration};
+    var stroke = select(0.0, 1.0, gaitClock <= 0.0);
+    if (swim) {
+      stroke = smoothstep(0.0, duration, before) - smoothstep(0.0, duration, gaitClock);
+    }
+    let crest = before > 0.5 * duration && gaitClock <= 0.5 * duration;
     if (gaitClock <= 0.0) {
-      gaitClock = 0.35 + rnd(i, 60u) * 1.1;
+      gaitClock = 0.35 + rnd(i, 60u) * 1.1 + select(0.0, gaitClock, swim);
+    }
+    if (stroke > 0.0) {
       let sp = length(vel);
       let blend = select(0.2, dirSpeed * 1.2, mode == FLOCK);
       var d3: vec3f;
@@ -1529,12 +1577,10 @@ fn simStep(@builtin(global_invocation_id) gid: vec3u) {
       let dl = max(length(d3), 1e-6);
       let imp = gaitP * spdF * (0.4 + dirSpeed * 0.9 + fearI * 0.7)
         * maxSpeedBase * 0.34;
-      vel += vec3f(
-        (d3.x / dl) * imp,
-        (d3.y / dl) * imp,
-        (d3.z / dl) * imp * 0.7,
-      );
-      if (imp > 0.35 && glow < imp * 0.5) { glow = imp * 0.5; }
+      vel += (d3 / dl) * (imp * stroke) * vec3f(1.0, 1.0, 0.7);
+      if (imp > 0.35 && (!swim || crest)) {
+        glow = max(glow, imp * select(0.5, 0.32, swim));
+      }
     }
   }
 

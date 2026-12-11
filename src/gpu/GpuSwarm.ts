@@ -17,6 +17,7 @@ import {
 } from "../presets";
 import { baseStops, flashFromBase, hexToRgb, mulberry32 } from "../color";
 import { SNAPSHOT_VERSION, type Snapshot, type SwarmSystem } from "../system";
+import { initialHeading, startSwimming, turnArc, turnOrigin } from "../swim";
 import { SwarmCamera } from "./camera";
 import {
   FINE_CELLS,
@@ -258,14 +259,15 @@ export class GpuSwarm implements SwarmSystem {
   private headX = 1;
   private headY = 0;
   private headZ = 0;
-  // Turn wave (GPU-only): fish outside a sphere growing from the vanguard
-  // fish keep the pre-turn heading, so the turn spreads from a small group.
+  // The swimming wave travels from the leading shoulder. The original
+  // wave follows a single vanguard fish (turnIndex).
   private turnOldX = 1;
   private turnOldY = 0;
   private turnOldZ = 0;
   private turnIndex = 0;
   private turnRadius = 0;
   private turnActive = 0;
+  private arc = 0;
   /** An alarm collapse waiting for a running turn to finish. */
   private alarmPending = false;
   /** Consecutive turns (through cruise) since another mood; capped at 2. */
@@ -300,13 +302,13 @@ export class GpuSwarm implements SwarmSystem {
   /** Set right before enterMood(M_CONTRACT) to pick the harder contraction. */
   private contractFromAlarm = false;
 
-  constructor(device: GPUDevice, aspect: number, count: number) {
+  constructor(device: GPUDevice, aspect: number, count: number, initial?: Partial<SwarmParams>) {
     this.device = device;
     this.camera = new SwarmCamera(aspect);
-    this.params = { ...DEFAULT_PARAMS };
+    this.params = { ...DEFAULT_PARAMS, ...initial };
 
     // Random initial heading so every load starts differently.
-    const a = Math.random() * Math.PI * 2;
+    const a = initialHeading(aspect, this.params.swim);
     this.headX = Math.cos(a);
     this.headY = Math.sin(a);
 
@@ -719,6 +721,9 @@ export class GpuSwarm implements SwarmSystem {
       this.staticsHost[st + 5] = 0.7 + Math.random() * 0.6; // social
       this.staticsHost[st + 6] = Math.random(); // seed
     }
+    if (this.params.swim) {
+      startSwimming(dyn, dyn, 12, 4, this.params, this.headX, this.headY);
+    }
     this.colorSeed = (Math.random() * 2 ** 32) >>> 0;
     this.regenerateColors();
 
@@ -1095,17 +1100,19 @@ export class GpuSwarm implements SwarmSystem {
         this.turnOldY = this.headY;
         this.turnOldZ = this.headZ;
         this.pickNewHeading(70, 155);
-        // Seed the turn through a vanguard cluster: one pocket darts onto
-        // the new heading and the wave front grows from its center fish.
+        // Keep the index draw in both modes so switching swimming on does
+        // not change the director's random sequence.
         const idx = (Math.random() * this.count) | 0;
         this.turnIndex = idx;
         this.turnRadius = 0;
-        this.turnActive = 1;
-        this.pending.push({
+        this.turnActive = P.swim ? 0 : 1;
+        this.arc = turnArc(this.turnOldX, this.turnOldY, this.headX, this.headY, 0);
+        const c = this.centroid;
+        this.pending.push(P.swim ? {
           kind: EV_VANGUARD,
-          index: idx,
-          needsResolve: true,
-        });
+          center: turnOrigin(c.x, c.y, c.z, this.rmsRadius, this.turnOldX, this.turnOldY, this.arc),
+          radius: this.rmsRadius,
+        } : { kind: EV_VANGUARD, index: idx, needsResolve: true });
         break;
       }
       case M_MILL:
@@ -1616,6 +1623,9 @@ export class GpuSwarm implements SwarmSystem {
     U[91] = this.sparkLeft > 0 ? GPU_TUNING.sparkRadius : 0;
     U[92] = this.lureNear;
     U[93] = this.lureStill ? 1 : 0;
+    U[94] = P.swim ? 1 : 0;
+    this.arc = turnArc(this.turnOldX, this.turnOldY, this.headX, this.headY, this.arc);
+    U[95] = this.arc;
 
     // ---- Pack events ----
     const batch = this.pending.splice(0, MAX_EVENTS);
@@ -1868,6 +1878,7 @@ export async function createGpuApp(
   container: HTMLElement,
   adapter: GPUAdapter,
   count: number,
+  initial?: Partial<SwarmParams>,
 ): Promise<
   GpuApp & { device: GPUDevice; lost: Promise<GPUDeviceLostInfo> }
 > {
@@ -1890,7 +1901,7 @@ export async function createGpuApp(
   let system: GpuSwarm;
   let renderer: GpuRenderer;
   try {
-    system = new GpuSwarm(device, width / Math.max(1, height), count);
+    system = new GpuSwarm(device, width / Math.max(1, height), count, initial);
     renderer = new GpuRenderer(device, canvas, system);
     renderer.resize(width, height, window.devicePixelRatio || 1);
   } catch (err) {

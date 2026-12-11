@@ -5,7 +5,7 @@ import { FINE_CELLS } from "./wgsl-sim";
 
 /**
  * Renders the swarm straight out of the sim's storage buffers — zero
- * per-frame CPU↔GPU traffic beyond one 144-byte uniform write.
+ * per-frame CPU↔GPU traffic beyond one 160-byte uniform write.
  *
  * Two passes: instanced-quad sprites accumulate additively into an HDR
  * rgba16float target (the reference's exact sprite math), then a
@@ -22,7 +22,7 @@ export class GpuRenderer {
   private spritePipeline!: GPURenderPipeline;
   private tonemapPipeline!: GPURenderPipeline;
   private uniformsB: GPUBuffer;
-  private uniforms = new Float32Array(36);
+  private uniforms = new Float32Array(40);
 
   private hdr: GPUTexture | null = null;
   private hdrView!: GPUTextureView;
@@ -224,6 +224,7 @@ export class GpuRenderer {
     R[34] = P.flashSize ?? 0.45;
     // Hashed fine grid: other cells' fish sharing the 27 buckets, on average.
     R[35] = (27 * sys.getCount()) / FINE_CELLS;
+    R[36] = P.swim ? 1 : 0;
     this.device.queue.writeBuffer(this.uniformsB, 0, R);
 
     const enc = this.device.createCommandEncoder({ label: "render" });

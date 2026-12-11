@@ -16,7 +16,9 @@
  *   flash  flash color rgb, camera z
  *   crowd  nRef (expected 27-fine-cell count at the school's live mean density), crowdDim, flashSize,
  *          foreign (expected fish from other cells in 27 hashed buckets: 27 · count / buckets)
+ *   swim   swimming on/off, unused yzw
  */
+import { GPU_TUNING } from "../params";
 // The sim's fine-grid geometry, so crowd dim indexes the same cells.
 import { WGSL_FINE_GRID } from "./wgsl-sim";
 
@@ -28,6 +30,7 @@ struct RU {
   c: vec4f,
   flash: vec4f,
   crowd: vec4f,
+  swim: vec4f,
 }
 ${WGSL_FINE_GRID}
 
@@ -57,11 +60,10 @@ struct VOut {
   @builtin(position) clip: vec4f,
   @location(0) color: vec3f,
   @location(1) misc: vec4f, // energy, tw, glow, seed
-  @location(2) dirStretch: vec4f, // dir.xy, stretch, unused
-  @location(3) uvc: vec2f,
+  @location(2) body: vec3f, // swim-frame uv, taper
   // Flat so a crowd fade of exactly 1.0 stays exactly 1.0 (no
   // interpolation round-off): crowdDim 0 must be bit-identical.
-  @location(4) @interpolate(flat) crowdFade: f32,
+  @location(3) @interpolate(flat) crowdFade: f32,
 }
 
 @vertex
@@ -86,21 +88,32 @@ fn vsSprite(
   let tw = 1.0 - uTwinkle * 0.5
     * (0.5 + 0.5 * sin(time * (0.5 + seed * 1.9) + seed * 87.0));
 
-  // The camera has identity rotation, so view-space velocity is velocity:
-  // screen-space swim direction + stretch fall out directly.
-  let sp = length(vel.xy);
-  let stretch = 1.0 + uStretch * min(sp * 0.16, 1.7);
+  // Perspective matters at the edges: a fish swimming toward the
+  // camera also moves away from screen center.
+  let depth = R.flash.w - pos.z;
+  let swimming = R.swim.x > 0.5 && R.c.z == 0.0;
+  let motion = select(vel.xy, vel.xy + pos.xy * (vel.z / max(depth, 0.1)), swimming);
+  let sp = length(motion);
+  let basePx = st.colorSize.w * R.b.x * (1.0 + energy * R.crowd.z)
+    * (0.72 + 0.28 * tw) * R.a.z * (340.0 / max(depth, 0.1));
+  // Tiny cores shimmer as they cross pixels if narrowed any further.
+  let taper = select(0.0, min(1.0, uStretch * 2.0) * smoothstep(0.15, 1.65, sp)
+    * smoothstep(3.0, 7.0, basePx) * ${GPU_TUNING.swimTaper}, swimming);
+  // Trade width for length to preserve the light budget. A resting
+  // swimmer is still a round mote.
+  let slender = 1.0 + 0.68 * taper;
+  let stretch = (1.0 + uStretch * min(sp * 0.16, 1.7)) * slender;
   var dir = vec2f(1.0, 0.0);
-  if (sp > 0.001) { dir = vel.xy / sp; }
+  if (sp > 0.001) { dir = motion / sp; }
 
-  let depth = R.flash.w - pos.z; // -viewZ; camera looks down -z from camZ
-  var sizePx = st.colorSize.w * R.b.x * (1.0 + energy * R.crowd.z)
-    * (0.72 + 0.28 * tw) * R.a.z * (340.0 / max(depth, 0.1)) * stretch;
-  if (depth < 0.1) { sizePx = 0.0; } // behind the camera: collapse
+  let sizePx = select(0.0, basePx * stretch, depth >= 0.1);
 
+  // Orient the quad itself so long, thin swimmers cost no extra fill.
+  let across = vec2f(-dir.y, dir.x);
+  let offset = dir * corner.x + across * (corner.y / (stretch * slender));
   var clip = R.vp * vec4f(pos, 1.0);
   clip = vec4f(
-    clip.xy + corner * (sizePx / R.a.xy) * clip.w,
+    clip.xy + offset * (sizePx / R.a.xy) * clip.w,
     clip.zw,
   );
 
@@ -154,23 +167,18 @@ fn vsSprite(
   out.clip = clip;
   out.color = st.colorSize.rgb;
   out.misc = vec4f(energy, tw, glow, seed);
-  out.dirStretch = vec4f(dir, stretch, 0.0);
-  out.uvc = corner * 0.5;
+  out.body = vec3f(corner * 0.5, taper);
   out.crowdFade = crowdFade;
   return out;
 }
 
 @fragment
 fn fsSprite(in: VOut) -> @location(0) vec4f {
-  let uvc = in.uvc;
-  let dir = in.dirStretch.xy;
-  let vStretch = in.dirStretch.z;
-  // Rotate into the swim frame and compress the across-axis: the sprite
-  // becomes a streak along the direction of motion.
-  let pr = vec2f(
-    dot(uvc, dir),
-    (uvc.x * dir.y - uvc.y * dir.x) * vStretch,
-  );
+  // Fuller at the leading shoulder, fading to a fine tail.
+  let taper = in.body.z;
+  let x = in.body.x - 0.08 * taper;
+  let pr = vec2f(x * (1.0 + taper * clamp(2.0 * x, -0.2, 0.4)),
+    in.body.y * (1.0 + taper * (max(-2.0 * x, 0.0) - 0.1)));
   let d = length(pr) * 2.0;
   if (d > 1.0) { discard; }
 
@@ -220,6 +228,7 @@ struct RU {
   c: vec4f,
   flash: vec4f,
   crowd: vec4f,
+  swim: vec4f,
 }
 
 @group(0) @binding(0) var<uniform> R: RU;

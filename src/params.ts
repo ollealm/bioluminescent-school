@@ -255,13 +255,18 @@ export const GPU_TUNING = {
    */
   sampleCandidates: 96,
   /**
-   * Speed (u/s) of the turn wave: fish adopt the new heading once the front,
-   * a sphere growing from the vanguard fish, reaches them; outside it they
-   * keep the old one and alignment carries the turn ahead of the front. A
-   * school of RMS radius ~4-5 u is crossed in ~2.5 s, inside the turn's
-   * (2.6-4 s)/tempo duration, so the whole school turns before cruise.
+   * Speed (u/s) of the turn wave. Swimming measures from the leading
+   * shoulder at launch. The original wave follows its vanguard fish.
+   * The director allows 2.4 RMS radii of travel plus time to settle.
    */
   turnWaveSpeed: 3.2,
+  /** Seconds for one fish to round a bend once the wave reaches it. */
+  turnArcSeconds: 0.85,
+  /** Length of the propulsive part of a gait cycle, in gait-clock units.
+   * Shorter than the shortest interval (0.35), leaving a free glide. */
+  strokeDuration: 0.19,
+  /** Keep a hint of direction in the glow without a distinct head and tail. */
+  swimTaper: 0.6,
   /**
    * The lure (owner's ask: a click is curiosity, not a scare, and subtle).
    * Each click raises the school's interest (lureGain of what is left to
@@ -430,6 +435,8 @@ export interface SwarmParams {
   startle: number;
   /** Burst-and-glide swimming intensity (thrust impulses, then coasting). */
   gait: number;
+  /** 1 for swimming strokes and banking turns, 0 for the original impulses. */
+  swim: number;
   /**
    * Fork lever. How often and how hard the school contracts in on itself, then
    * releases (the director's CONTRACT mood). 0 = the reference FSM exactly;
@@ -580,6 +587,7 @@ export const DEFAULT_PARAMS: SwarmParams = {
   tempo: 1.0,
   startle: 0.5,
   gait: 0.8,
+  swim: 0,
   collapse: 0,
   shape: 0,
   herd: 0,
