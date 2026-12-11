@@ -64,12 +64,37 @@ for (const backend of ["gpu", "cpu"]) {
         }
         moods.push(swarm.moodName);
       }
-      window.__render();
       const canvas = document.querySelector("canvas");
-      const ctx = new OffscreenCanvas(canvas.width, canvas.height).getContext("2d");
+      const { width, height } = canvas;
+      const visible = (pixels) => pixels.some((v, i) => i % 4 === 3 && v > 16);
+      if (swarm.readState) {
+        // Read the actual tonemapped texture. A synchronous WebGPU → 2D
+        // canvas copy can return a blank frame on the headless Linux runner.
+        const ctx = canvas.getContext("webgpu");
+        const config = ctx.getConfiguration();
+        const { device } = config;
+        ctx.configure({ ...config, usage: config.usage | GPUTextureUsage.COPY_SRC });
+        const bytesPerRow = Math.ceil(width * 4 / 256) * 256;
+        const buffer = device.createBuffer({
+          size: bytesPerRow * height,
+          usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ,
+        });
+        try {
+          window.__render();
+          const encoder = device.createCommandEncoder();
+          encoder.copyTextureToBuffer({ texture: ctx.getCurrentTexture() },
+            { buffer, bytesPerRow }, { width, height });
+          device.queue.submit([encoder.finish()]);
+          await buffer.mapAsync(GPUMapMode.READ);
+          return { moods, visible: visible(new Uint8Array(buffer.getMappedRange())) };
+        } finally {
+          buffer.destroy();
+        }
+      }
+      window.__render();
+      const ctx = new OffscreenCanvas(width, height).getContext("2d");
       ctx.drawImage(canvas, 0, 0);
-      const pixels = ctx.getImageData(0, 0, canvas.width, canvas.height).data;
-      return { moods, visible: pixels.some((v, i) => i % 4 === 3 && v > 16) };
+      return { moods, visible: visible(ctx.getImageData(0, 0, width, height).data) };
     });
     assert.deepEqual(result.moods, ["cruise", "turn", "mill", "hover", "startle", "contract"]);
     assert.ok(result.visible);
