@@ -1,160 +1,80 @@
-import type { DevPanel } from "./DevPanel";
 import { DEFAULT_PARAMS, type SwarmParams } from "./params";
 import { CATEGORY_KEYS, PRESET_REGISTRY, type PresetCategory } from "./presets";
 import type { Snapshot, SwarmSystem } from "./system";
 
-/**
- * Feel A/B: compare whole tuned states live, and share them by URL.
- *
- * Every `snapshots/*.json` is a "feel" (a full Snapshot, the same shape the
- * panel's Copy JSON produces), keyed by basename. The panel's Feel A/B row
- * switches between them in sorted order with site-default always first.
- * The active feel is mirrored into `?feel=<name>`, so a link reproduces it.
- *
- * Adding a feel is a file drop: "Save feel..." in the panel downloads
- * `<name>.json`, move it into snapshots/ and Vite picks it up.
- */
+export const CPU_CAPACITY = 8000;
+const DEFAULT_FEEL = "olle-work";
 
-const modules = import.meta.glob<Snapshot>("../snapshots/*.json", {
-  eager: true,
-  import: "default",
-});
-
-export const FEELS: Record<string, Snapshot> = {};
-for (const [path, snap] of Object.entries(modules)) {
-  const name = path.split("/").pop()!.replace(/\.json$/, "");
-  FEELS[name] = snap;
-}
-
-/** Hotkey order: site-default first (the canonical reference), rest by name. */
-/** Own keys only: `?feel=toString` must not resolve to a prototype member.
- * (Object.hasOwn is ES2022; the tsconfig lib is ES2020.) */
-function isFeel(name: string): boolean {
-  return Object.prototype.hasOwnProperty.call(FEELS, name);
-}
-
-export const FEEL_NAMES: string[] = Object.keys(FEELS).sort((a, b) =>
-  a === "site-default" ? -1 : b === "site-default" ? 1 : a.localeCompare(b),
-);
-
-/** The feel a plain visit boots into on both backends: the one shipped on olle.work. */
-export const DEFAULT_FEEL = "olle-work";
-
-/** The spawn needs the chosen feel before the panel and switcher exist. */
-export function initialFeel(): Snapshot {
+/** Save a snapshot into snapshots/<name>.json to load with ?feel=<name>. */
+export function selectedFeel(): Snapshot {
+  const snapshots = import.meta.glob<Snapshot>("../snapshots/*.json", {
+    eager: true,
+    import: "default",
+  });
   const name = new URLSearchParams(location.search).get("feel");
-  return FEELS[name && isFeel(name) ? name : DEFAULT_FEEL];
+  const selected = name && snapshots[`../snapshots/${name}.json`];
+  if (name && !selected) console.warn(`[feel] unknown ?feel=${name}`);
+  return selected || snapshots[`../snapshots/${DEFAULT_FEEL}.json`];
 }
 
-/** The CPU fallback has no GPU state readback; that is how it is told apart. */
-function isCpu(system: SwarmSystem): boolean {
-  return typeof (system as unknown as { readState?: unknown }).readState !== "function";
+interface FeelOptions {
+  coarse: boolean;
+  reducedMotion: boolean;
+  countOverride: number;
+  carry?: Snapshot;
 }
 
-export interface FeelSwitcherOptions {
-  /** How a feel's snapshot (count stripped) reaches the system. */
-  apply?: (snap: Partial<Snapshot>) => void;
-  /** Apply DEFAULT_FEEL when the URL names none (the production boot). */
-  useDefault?: boolean;
-}
+/** Resolve the same settings for the initial spawn, a device loss and Reset.
+ * The saved GPU count is for reference. Density follows the device and URL. */
+export function resolveFeel(
+  feel: Snapshot,
+  backend: "gpu" | "cpu",
+  { coarse, reducedMotion, countOverride, carry }: FeelOptions,
+): Snapshot {
+  const defaults = { ...DEFAULT_PARAMS, ...feel.params };
+  const params = { ...defaults, ...carry?.params };
+  const override = Number.isFinite(countOverride) && countOverride >= 1
+    ? Math.max(64, Math.floor(countOverride))
+    : 0;
+  let count = carry?.count ?? (override || (coarse ? 20000 : 25000));
 
-export interface FeelSwitcher {
-  /** Apply a feel by name; false if unknown. */
-  select(name: string): boolean;
-  readonly names: readonly string[];
-  /** The feel applied at install (from ?feel= or the default), if any. */
-  readonly applied: string | null;
-  /** Unbind hotkeys and detach from the panel (call before a re-mount). */
-  dispose(): void;
-}
-
-export function installFeelSwitcher(
-  system: SwarmSystem,
-  panel: DevPanel,
-  opts: FeelSwitcherOptions = {},
-): FeelSwitcher {
-  const apply = opts.apply ?? ((snap) => system.applySnapshot(snap));
-
-  const select = (name: string, o: { updateUrl?: boolean } = {}): boolean => {
-    if (!isFeel(name)) return false;
-    const snap = FEELS[name];
-    // A feel is a temperament, not a density: the snapshot's count is
-    // ignored so A/B comparisons happen at equal density (the boot default,
-    // the count slider, or ?count= decide how many fish there are).
-    const { count: _count, ...rest } = snap;
-    void _count;
-    // Replace, not merge: keys the snapshot predates (crowdDim in
-    // site-default) must return to defaults, not keep the last feel's.
-    // Same for the accent and base: a feel without one clears the last override.
-    apply({ ...rest, accent: rest.accent ?? null, base: rest.base ?? null, params: { ...DEFAULT_PARAMS, ...rest.params } });
-    // The CPU fallback takes the feel's per-backend overrides on top (fewer
-    // fish need their own speed and brightness), and its own count unless
-    // the URL pins one. Before the preset check below, which reads params.
-    if (isCpu(system) && snap.cpu) {
-      const { count: cpuCount, ...cpuParams } = snap.cpu;
-      const live = system.params as unknown as Record<string, number>;
-      for (const [k, v] of Object.entries(cpuParams)) {
-        if (k in DEFAULT_PARAMS && typeof v === "number") live[k] = v;
-      }
-      const urlCount = Number(new URLSearchParams(location.search).get("count")) || 0;
-      // A phone boots with fewer fish than the desktop count a feel names;
-      // a feel may thin it further but never raise it.
-      const coarse = window.matchMedia("(pointer: coarse)").matches;
-      const allowed = !coarse || (cpuCount ?? 0) < system.getCount();
-      if (cpuCount && !urlCount && allowed && cpuCount !== system.getCount()) {
-        if (system.resize) system.resize(cpuCount);
-        else system.rebuild(cpuCount);
-      }
-    }
-    // A feel usually carries the preset names it was derived from, but its
-    // sliders have moved on. Highlighting "Lagoon" over olle-work's values
-    // misleads (and clicking it wipes the feel's tuning), so a category
-    // whose values no longer match its preset shows no highlight.
-    for (const cat of Object.keys(CATEGORY_KEYS) as PresetCategory[]) {
-      const preset = PRESET_REGISTRY[cat][system.presetNames[cat]];
-      if (!preset) continue;
-      const live = system.params as unknown as Record<keyof SwarmParams, number>;
-      const base = { ...DEFAULT_PARAMS, ...preset.params } as Record<keyof SwarmParams, number>;
-      if (CATEGORY_KEYS[cat].some((k) => live[k] !== base[k])) {
-        system.presetNames[cat] = "";
-      }
-    }
-
-    // Already in the URL (boot apply, same key twice): no history churn.
-    const query = new URLSearchParams(location.search);
-    if (o.updateUrl !== false && query.get("feel") !== name) {
-      query.set("feel", name);
-      history.replaceState(history.state, "", `${location.pathname}?${query}${location.hash}`);
-    }
-
-    panel.refresh();
-    panel.setFeelName(name);
-    return true;
-  };
-
-  panel.onReset = () => void select(DEFAULT_FEEL, { updateUrl: false });
-
-  let applied: string | null = null;
-  const requested = new URLSearchParams(location.search).get("feel");
-  if (requested && select(requested)) {
-    applied = requested;
-  } else {
-    // A typo'd link still gets the shipped look rather than bare defaults.
-    if (requested) console.warn(`[feel] unknown ?feel=${requested}; have: ${FEEL_NAMES.join(", ")}`);
-    if (opts.useDefault && isFeel(DEFAULT_FEEL)) {
-      // The shipped look: a plain visit gets the final feel, silently (no
-      // URL rewrite). Only a re-mount carrying the live state passes
-      // useDefault false.
-      if (select(DEFAULT_FEEL, { updateUrl: false })) applied = DEFAULT_FEEL;
+  if (backend === "cpu") {
+    const { count: cpuCount = 4000, ...overrides } = feel.cpu ?? {};
+    // A GPU-sized URL should still leave a usable fallback on a slower device.
+    count = override && override <= CPU_CAPACITY
+      ? override
+      : Math.min(cpuCount, coarse ? 2200 : CPU_CAPACITY);
+    for (const key of Object.keys(overrides) as (keyof SwarmParams)[]) {
+      // Preserve live slider changes across device loss. Only untouched
+      // GPU defaults should be replaced by their CPU equivalents.
+      if (params[key] === defaults[key]) params[key] = overrides[key]!;
     }
   }
 
-  return {
-    select,
-    names: FEEL_NAMES,
-    applied,
-    dispose() {
-      panel.onReset = undefined;
-    },
-  };
+  // A carried snapshot already includes any slowdown.
+  if (!carry && reducedMotion) {
+    params.timeScale = 0.5;
+    params.spontaneous *= 0.4;
+  }
+  const state = carry ?? feel;
+  return { ...state, count, params, accent: state.accent ?? null, base: state.base ?? null };
+}
+
+export function applyFeel(system: SwarmSystem, snapshot: Snapshot): void {
+  // A reset can resize the existing school without respawning it.
+  const { count, ...settings } = snapshot;
+  system.applySnapshot(settings);
+  if (system.getCount() !== count) {
+    if (system.resize) system.resize(count);
+    else system.rebuild(count);
+  }
+  // A tuned snapshot can retain the name of a preset it no longer matches.
+  for (const cat of Object.keys(CATEGORY_KEYS) as PresetCategory[]) {
+    const preset = PRESET_REGISTRY[cat][system.presetNames[cat]];
+    if (!preset) continue;
+    const base = { ...DEFAULT_PARAMS, ...preset.params };
+    if (CATEGORY_KEYS[cat].some((k) => system.params[k] !== base[k])) {
+      system.presetNames[cat] = "";
+    }
+  }
 }

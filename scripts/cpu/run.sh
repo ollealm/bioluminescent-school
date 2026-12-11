@@ -3,8 +3,13 @@
 #   sh scripts/cpu/run.sh bench | determinism
 set -e
 cd "$(dirname "$0")/../.."
-tool="$1"
-out="$(mktemp -d)/$tool.mjs"
+case "$1" in
+  bench|determinism) tool="$1" ;;
+  *) echo "Usage: $0 bench|determinism" >&2; exit 1 ;;
+esac
+dir="$(mktemp -d)"
+out="$dir/$tool.mjs"
+trap 'rm -f "$out"; rmdir "$dir"' EXIT
 # The benchmark also runs in jsc (no Node APIs); the determinism check hashes with node:crypto.
 platform=neutral; [ "$tool" = determinism ] && platform=node
 node_modules/.bin/esbuild "scripts/cpu/$tool.ts" --bundle --format=esm --platform="$platform" \

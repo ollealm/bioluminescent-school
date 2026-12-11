@@ -8,8 +8,7 @@
 //   sh scripts/cpu/run.sh determinism > after.txt    # on the new code
 //   diff before.txt after.txt
 //
-// It boots the olle-work snapshot whole (count included, so 8,000 fish at
-// the capacity cap): slow (~2 min), but it exercises every lever.
+// Run with the same desktop CPU count and settings the page boots with.
 import { createHash } from "node:crypto";
 
 // A fake clock, one frame per step: pointer kinematics read performance.now().
@@ -25,15 +24,12 @@ Math.random = () => {
 };
 
 import * as THREE from "three";
-import { ParticleSystem } from "../../src/cpu/ParticleSystem";
-import snap from "../../snapshots/olle-work.json";
+import { createSchool } from "./school";
 
-const scene = new THREE.Scene();
 const camera = new THREE.PerspectiveCamera(55, 16 / 9, 0.1, 200);
 camera.position.set(0, 0, 26);
 camera.updateMatrixWorld();
-const sys = new ParticleSystem(scene, { camera, count: 2200, capacity: 8000 });
-sys.applySnapshot(snap);
+const sys = createSchool(false, camera);
 
 const hash = (): string => {
   const h = createHash("sha256");
@@ -59,7 +55,7 @@ const run = (label: string, frames: number, each?: (f: number) => void) => {
 };
 
 run("boot", 120);
-for (const mood of sys.moodNames as string[]) {
+for (const mood of sys.moodNames) {
   sys.forceMood(mood);
   run(mood, 90);
 }

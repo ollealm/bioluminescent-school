@@ -1,6 +1,6 @@
 import { DevPanel } from "./DevPanel";
 import { installDiagnostics, type Diagnostics } from "./diagnostics";
-import { initialFeel, installFeelSwitcher, type FeelSwitcher } from "./feel";
+import { applyFeel, CPU_CAPACITY, resolveFeel, selectedFeel } from "./feel";
 import { cpuSpec, FramePacer, gpuSpec, makeGovernor, type Governor, type GovernorSpec } from "./governor";
 import type { ProfileOptions, StageReport } from "./gpu/profile";
 import type { FilmstripOptions } from "./review";
@@ -59,7 +59,6 @@ interface Mounted {
   application: App;
   system: SwarmSystem;
   panel: DevPanel;
-  feel: FeelSwitcher;
   governor: Governor | null;
 }
 
@@ -87,14 +86,9 @@ let cpuReason = "";
 // agent panes report hidden but still need a live school.
 const keepAliveParam = query.has("alive");
 
-// Count is decided by input type only. Width is a layout fact, not a device
-// fact: a hidden tab, embed or preview pane can report a narrow window at
-// boot, and the school would stay pinned at the phone count forever.
+// Use the input type for density defaults. A narrow or hidden desktop
+// window should still get the desktop school.
 const coarsePointer = window.matchMedia("(pointer: coarse)").matches;
-// Touch: 20k. WebGPU in iOS Safari needs iOS 26, so an iPhone 11 at least,
-// and an iPhone 11 runs 30k at a clean 60 fps (2026-10-15).
-const GPU_COUNT = coarsePointer ? 20000 : 25000;
-const CPU_COUNT = coarsePointer ? 2200 : 4000;
 
 let live: Mounted | null = null;
 // The async harness/feel probes step the sim themselves. A depth, not a
@@ -181,10 +175,14 @@ async function mountBackend(
   let application: App | null = null;
   let governorSpec: GovernorSpec | null = null;
   let label = "webgpu";
-  let countMax = 100000;
-  let count = 0;
   let detail = "";
-  const initial = carry ?? initialFeel();
+  const opts = {
+    coarse: coarsePointer,
+    reducedMotion: window.matchMedia("(prefers-reduced-motion: reduce)").matches,
+    countOverride,
+  };
+  const feel = selectedFeel();
+  let settings = resolveFeel(feel, "gpu", { ...opts, carry });
 
   if (!tryGpu) cpuReason = "GPU device lost twice";
   if (tryGpu) {
@@ -192,8 +190,7 @@ async function mountBackend(
     if (adapter) {
       try {
         const { createGpuApp } = await import("./gpu/GpuSwarm");
-        count = carry?.count || countOverride || GPU_COUNT;
-        const gpuApp = await createGpuApp(app, adapter, count, initial.params);
+        const gpuApp = await createGpuApp(app, adapter, settings.count, settings.params);
         gpuApp.lost.then(onDeviceLost);
         Object.assign(window as object, { __gpuDevice: gpuApp.device });
         application = gpuApp;
@@ -208,12 +205,8 @@ async function mountBackend(
 
   if (!application) {
     const { createCpuApp } = await import("./cpu/CpuSwarm");
-    count = countOverride || CPU_COUNT;
-    countMax = 8000;
-    // Allocated to the slider's range, so neither the slider nor the
-    // governor ever respawns the school.
-    const { count: _count, ...cpuParams } = initial.cpu ?? {};
-    const cpuApp = createCpuApp(app, count, countMax, { ...initial.params, ...cpuParams });
+    settings = resolveFeel(feel, "cpu", { ...opts, carry });
+    const cpuApp = createCpuApp(app, settings.count, CPU_CAPACITY, settings.params);
     application = cpuApp;
     governorSpec = cpuSpec(cpuApp);
     label = "cpu·three";
@@ -229,45 +222,27 @@ async function mountBackend(
   const gpu = label === "webgpu";
   diagnostics?.setBackend(gpu ? "gpu · webgpu" : "cpu · three.js", detail, gpu);
 
-  const reduceMotion =
-    !carry && window.matchMedia("(prefers-reduced-motion: reduce)").matches;
-  const applyReducedMotion = (): void => {
-    system.params.timeScale = 0.5;
-    system.params.spontaneous *= 0.4;
-  };
-  if (reduceMotion) applyReducedMotion();
-
+  applyFeel(system, settings);
   const panel = new DevPanel(system, {
     startOpen: panelOpen,
-    countMax,
-    countStep: countMax > 10000 ? 500 : 100,
+    countMax: gpu ? 100000 : CPU_CAPACITY,
+    countStep: gpu ? 500 : 100,
     backendLabel: label,
+    onReset: () => {
+      const url = new URL(location.href);
+      url.searchParams.delete("feel");
+      history.replaceState(history.state, "", url);
+      const reset = resolveFeel(selectedFeel(), gpu ? "gpu" : "cpu", opts);
+      // The GPU density slider is independent of the selected feel.
+      if (gpu) reset.count = system.getCount();
+      applyFeel(system, reset);
+    },
   });
-  // Feel A/B (src/feel.ts) applies any ?feel= selection itself, and a
-  // plain visit always boots into the shipped feel. Only a re-mount after
-  // a lost device skips it: that carries the live state instead.
-  const feel = installFeelSwitcher(system, panel, {
-    apply: (snap) => system.applySnapshot(snap),
-    useDefault: !carry,
-  });
-  // A feel snapshot replaces every param, the slowdown included: re-apply
-  // it on top so reduced motion still wins.
-  if (reduceMotion && feel.applied) {
-    applyReducedMotion();
-    panel.refresh();
-  }
-  if (carry) {
-    // Last, after any ?feel= apply: on a re-mount the live state (slider
-    // tweaks included) wins.
-    system.applySnapshot({ ...carry, count });
-    panel.refresh();
-  }
 
   live = {
     application,
     system,
     panel,
-    feel,
     // Created after every count-changing step above, so its target is the
     // count this mount actually settled on (a ?count= is its target).
     // ?governOff pins the count: the governor only measures, for ?diag.
@@ -294,7 +269,6 @@ async function onDeviceLost(info: GPUDeviceLostInfo): Promise<void> {
   if (old.governor) snapshot.count = old.governor.target();
   const panelOpen =
     document.querySelector<HTMLElement>(".blm-panel")?.style.display !== "none";
-  old.feel.dispose();
   old.panel.dispose();
   try {
     old.application.dispose(); // removes the canvas
@@ -314,32 +288,36 @@ function toNDC(e: PointerEvent): { x: number; y: number } {
   };
 }
 
-// While a probe owns the sim, a stray mouse move would re-park the
-// predator mid-measurement.
-window.addEventListener("pointermove", (e) => {
-  if (pauseDepth > 0) return;
-  live?.system.updateMousePosition(toNDC(e));
-});
+// One pointer steers the school. A touch ends on release, while a mouse
+// can continue hovering. The click's lure has its own lifetime.
+let activePointer: number | null = null;
+function trackPointer(e: PointerEvent): void {
+  if (!live || pauseDepth > 0) return;
+  activePointer = e.pointerId;
+  live.system.updateMousePosition(toNDC(e));
+}
 
+function clearPointer(): void {
+  activePointer = null;
+  if (pauseDepth === 0) live?.system.clearPointer();
+}
+
+window.addEventListener("pointermove", trackPointer);
 window.addEventListener("pointerdown", (e) => {
-  if (pauseDepth > 0) return;
-  // Clicks on the panel shouldn't detonate the swarm.
-  if ((e.target as HTMLElement).closest?.(ignoreSelector)) return;
-  live?.system.updateMousePosition(toNDC(e));
-  if (!live) return;
+  if (!live || pauseDepth > 0 || (e.target as Element).closest?.(ignoreSelector)) return;
+  trackPointer(e);
   if (live.system.lure) live.system.lure();
   else live.system.burst();
   onEvent?.("burst");
 });
-
-document.documentElement.addEventListener("mouseleave", () => {
-  if (pauseDepth > 0) return;
-  live?.system.clearPointer();
+window.addEventListener("pointerup", (e) => {
+  if (e.pointerType === "touch" && e.pointerId === activePointer) clearPointer();
 });
-window.addEventListener("blur", () => {
-  if (pauseDepth > 0) return;
-  live?.system.clearPointer();
+window.addEventListener("pointercancel", (e) => {
+  if (e.pointerId === activePointer) clearPointer();
 });
+document.documentElement.addEventListener("mouseleave", clearPointer);
+window.addEventListener("blur", clearPointer);
 
 // --- Resize ---
 function applySize(): void {

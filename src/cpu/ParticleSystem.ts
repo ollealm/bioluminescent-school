@@ -18,23 +18,13 @@ import {
   type PresetCategory,
 } from "../presets";
 import { SNAPSHOT_VERSION, type Snapshot, type SwarmSystem } from "../system";
-import { initialHeading, startSwimming, turnArc, turnOrigin } from "../swim";
+import { SchoolDirector, type Vec3 } from "../director";
+import { startSwimming, turnOrigin } from "../swim";
 
 // Behavioral modes (per particle)
 const FLOCK = 0;
 const WANDER = 1;
 const RETURN = 2;
-
-// School moods (whole-swarm director). CONTRACT is the `collapse` lever's
-// mood, unreachable at collapse 0, so the default FSM is v3's.
-const M_CRUISE = 0;
-const M_TURN = 1;
-const M_MILL = 2;
-const M_HOVER = 3;
-const M_STARTLE = 4;
-const M_CONTRACT = 5;
-
-const MOOD_NAMES = ["cruise", "turn", "mill", "hover", "startle", "contract"];
 
 // Spatial grid: dense, directly indexed. D³ cells of edge `perception`,
 // centered on the origin; positions outside clamp to border cells (distance
@@ -207,8 +197,6 @@ export interface ParticleSystemOptions {
   presets?: Partial<Record<PresetCategory, string>>;
 }
 
-type Vec3 = { x: number; y: number; z: number };
-
 /**
  * A living school of bioluminescent motes.
  *
@@ -239,16 +227,13 @@ type Vec3 = { x: number; y: number; z: number };
  * ported: the other compensations for 20× density (transmission /
  * fear-spread / refractory scales, predator crowd relief).
  */
-export class ParticleSystem implements SwarmSystem {
-  /** Live-tweakable parameters (the dev panel binds directly to this). */
-  readonly params: SwarmParams;
+export class ParticleSystem extends SchoolDirector implements SwarmSystem {
   presetNames: Record<PresetCategory, string> = { ...DEFAULT_PRESETS };
   paletteName: PaletteName;
   styleName: StyleName;
 
   private scene: THREE.Scene;
   private camera?: THREE.PerspectiveCamera;
-  private count = 0;
   /** Allocated slots; fish in [count, capacity) are dormant. */
   private capacity = 0;
   private minCapacity: number;
@@ -341,10 +326,6 @@ export class ParticleSystem implements SwarmSystem {
   private centroidX = 0;
   private centroidY = 0;
   private centroidZ = 0;
-  /** RMS distance of flock fish from the centroid: the school's live spread. */
-  private rmsRadius = 0;
-  /** Mean per-fish fear: the director's alarm signal. */
-  private meanFear = 0;
   private wanderClock = 5;
 
   // Evade: smoothed displacement of the school's center away from a parked
@@ -358,75 +339,14 @@ export class ParticleSystem implements SwarmSystem {
   private strikeCooldown = 0;
   private lastSlowTime = 0;
 
-  // --- Swarm director state ---
-  private mood = M_CRUISE;
-  private moodTimer = 6;
-  /** Dev test control: pin the director to one mood (index), null = the FSM. */
-  private forced: number | null = null;
-  private headX = 1;
-  private headY = 0;
-  private headZ = 0;
-  // Turn wave: fish outside a sphere growing from the vanguard fish keep
-  // the pre-turn heading, so the turn spreads from a small group.
-  private turnOldX = 1;
-  private turnOldY = 0;
-  private turnOldZ = 0;
-  private turnIndex = 0;
-  private turnRadius = 0;
-  private turnActive = 0;
-  private arc = 0;
-  /** An alarm collapse waiting for a running turn to finish. */
-  private alarmPending = false;
-  /** Consecutive turns (through cruise) since another mood; capped at 2. */
-  private turnsInARow = 0;
-  private startleClock = 25;
-  /** Countdown to the next resting agitation wave (shiver). */
-  private shiverClock = 8;
-  // Smoothed mood multipliers (live) and their targets
-  private dirAlign = 1;
-  private dirCoh = 1;
-  private dirMill = 0;
-  private dirDrive = 1;
-  private dirSpeed = 0.6;
-  /** Separation gain: 1 except the 1.25 pop released after a contraction. */
-  private dirSep = 1;
-  /** Herd-drive gain: swells while contracting, 1 otherwise. */
-  private dirHerd = 1;
-  private tgtAlign = 1;
-  private tgtCoh = 1;
-  private tgtMill = 0;
-  private tgtDrive = 1;
-  private tgtSpeed = 0.6;
-  private tgtSep = 1;
-  private tgtHerd = 1;
-
-  // Alarm-triggered collapse: a scare that subsides pulls the whole school
-  // into a bait ball.
-  /** meanFear smoothed over ~0.15 s. */
-  private alarm = 0;
-  /** Running max of alarm, decaying back toward it at 1/s. */
-  private alarmPeak = 0;
-  private alarmCooldown = 0;
-  /** Set right before enterMood(M_CONTRACT) to pick the harder contraction. */
-  private contractFromAlarm = false;
-
   constructor(scene: THREE.Scene, options: ParticleSystemOptions = {}) {
+    const aspect = typeof window !== "undefined" ? window.innerWidth / Math.max(1, window.innerHeight) : 1;
+    super(aspect, options.initial);
     this.scene = scene;
     this.camera = options.camera;
-    this.aspect =
-      typeof window !== "undefined"
-        ? window.innerWidth / Math.max(1, window.innerHeight)
-        : 1;
-
-    this.params = { ...DEFAULT_PARAMS, ...options.initial };
+    this.aspect = aspect;
     this.paletteName = "emerald";
     this.styleName = "glow";
-
-    // Random initial heading so every load starts differently.
-    const a = initialHeading(this.aspect, this.params.swim);
-    this.headX = Math.cos(a);
-    this.headY = Math.sin(a);
-    this.headZ = 0;
 
     this.material = this.createMaterial();
     this.setStyle(this.styleName);
@@ -440,47 +360,8 @@ export class ParticleSystem implements SwarmSystem {
     }
   }
 
-  getCount(): number {
-    return this.count;
-  }
-
-  /** Current director mood, for debugging / curiosity. */
   getMood(): string {
-    return MOOD_NAMES[this.mood];
-  }
-
-  /** Current director mood, for harnesses and debugging. */
-  get moodName(): string {
-    return MOOD_NAMES[this.mood];
-  }
-
-  get moodNames(): readonly string[] {
-    return MOOD_NAMES;
-  }
-
-  get forcedMood(): string | null {
-    return this.forced === null ? null : MOOD_NAMES[this.forced];
-  }
-
-  /**
-   * Pin the director to one mood so it can be judged in isolation; null
-   * hands control back to the FSM (the current mood runs out its timer).
-   */
-  forceMood(name: string | null): void {
-    const i = name === null ? -1 : MOOD_NAMES.indexOf(name);
-    this.forced = i < 0 ? null : i;
-    if (this.forced !== null) this.enterForced();
-  }
-
-  /** Re-enter the pinned mood; startle goes through startle() so its pocket fires again. */
-  private enterForced(): void {
-    if (this.forced === M_STARTLE) this.startle();
-    else this.enterMood(this.forced!);
-  }
-
-  /** RMS radius of a uniform ball filling 0.8 × the tank: R·√(3/5). */
-  private nominalRmsRadius(): number {
-    return this.params.containRadius * 0.8 * Math.sqrt(3 / 5);
+    return this.moodName;
   }
 
   // ------------------------------------------------------------------
@@ -1041,6 +922,8 @@ export class ParticleSystem implements SwarmSystem {
 
   clearPointer(): void {
     this.pointerActive = false;
+    this.hadPointerFrame = false;
+    this.pointerVel.set(0, 0, 0);
     this.hasPrevNDC = false;
     this.mouseSpeed = 0;
   }
@@ -1126,14 +1009,7 @@ export class ParticleSystem implements SwarmSystem {
    * panic + light sweeps outward, the school tightens, then calms down.
    * Happens spontaneously (rate = params.startle); callable for fun.
    */
-  startle(at?: Vec3): void {
-    this.startlePocket(at);
-    // While pinned to another mood a startle is just its pocket, so the
-    // forced mood stays isolated.
-    if (this.forced === null || this.forced === M_STARTLE) this.enterMood(M_STARTLE);
-  }
-
-  private startlePocket(at?: Vec3): void {
+  protected startlePocket(at?: Vec3): void {
     let ex: number, ey: number, ez: number;
     if (at) {
       ex = at.x; ey = at.y; ez = at.z;
@@ -1207,12 +1083,7 @@ export class ParticleSystem implements SwarmSystem {
    * outward; fear contagion carries the shiver on. No ignition or glow, so
    * movement comes before (and here without) light.
    */
-  private spawnShiver(): void {
-    // Arm the alarm: one pocket rarely lifts the school's mean fear past
-    // the collapse threshold on its own, and the re-contraction as the
-    // wave dies is the point of a shiver.
-    this.alarm = Math.max(this.alarm, 0.12);
-    this.alarmPeak = Math.max(this.alarmPeak, 0.12);
+  protected spawnShiver(): void {
     const amp0 = 0.55 + 0.3 * Math.random();
     const rMul = (2 + Math.random()) * Math.max(0.5, this.params.perception);
     const c = (Math.random() * this.count) | 0;
@@ -1300,167 +1171,8 @@ export class ParticleSystem implements SwarmSystem {
   }
 
   // ------------------------------------------------------------------
-  // Swarm director — the school's changing mind
+  // Turn waves
   // ------------------------------------------------------------------
-
-  private enterMood(mood: number): void {
-    const P = this.params;
-    const tempo = Math.max(0.25, P.tempo);
-    const prev = this.mood;
-    this.mood = mood;
-    // Released from a contraction, the school pops outward (separation
-    // 1.25) whatever mood it enters. The turn wave is not cleared here: it
-    // outlives the turn mood so the school never snaps onto the heading.
-    const popAfterContract = prev === M_CONTRACT && mood !== M_CONTRACT;
-    this.tgtSep = 1;
-    this.tgtHerd = 1;
-
-    switch (mood) {
-      case M_CRUISE:
-        this.moodTimer = (7 + Math.random() * 8) / tempo;
-        this.tgtAlign = 1.1;
-        this.tgtCoh = 1.0;
-        this.tgtMill = 0;
-        this.tgtDrive = 1.0;
-        this.tgtSpeed = 0.5 + Math.random() * 0.35;
-        // Sometimes ease into a slightly new direction.
-        if (Math.random() < 0.45) this.pickNewHeading(10, 40);
-        break;
-      case M_TURN: {
-        this.turnsInARow++;
-        // The wave's crossing time plus a beat to settle, not a tempo-
-        // scaled constant: a turn that ends before the front has crossed
-        // snaps the rest of the school and reads as a second turn.
-        this.moodTimer =
-          (2.4 * this.rmsRadius) / GPU_TUNING.turnWaveSpeed + 0.8 + Math.random() * 0.6;
-        this.tgtAlign = 1.6;
-        this.tgtCoh = 0.95;
-        this.tgtMill = 0;
-        // Softer than v3's 1.5: alignment carries the wave, the will
-        // doesn't swing the whole school at once.
-        this.tgtDrive = 1.2;
-        this.tgtSpeed = 0.95;
-        this.turnOldX = this.headX;
-        this.turnOldY = this.headY;
-        this.turnOldZ = this.headZ;
-        this.pickNewHeading(70, 155);
-        const leader = (Math.random() * this.count) | 0;
-        this.turnIndex = leader;
-        this.turnRadius = 0;
-        this.turnActive = P.swim ? 0 : 1;
-        this.arc = turnArc(this.turnOldX, this.turnOldY, this.headX, this.headY, 0);
-        if (P.swim) this.seedBankingTurn();
-        else this.seedTurnVanguard(leader);
-        break;
-      }
-      case M_MILL:
-        this.turnsInARow = 0;
-        this.moodTimer = (6 + Math.random() * 7) / tempo;
-        this.tgtAlign = 1.25;
-        this.tgtCoh = 1.05;
-        this.tgtMill = 1.1;
-        this.tgtDrive = 0.4;
-        this.tgtSpeed = 0.5;
-        break;
-      case M_HOVER:
-        this.turnsInARow = 0;
-        this.moodTimer = (3.5 + Math.random() * 5) / tempo;
-        this.tgtAlign = 0.85;
-        this.tgtCoh = 1.15;
-        this.tgtMill = 0.08;
-        this.tgtDrive = 0.15;
-        this.tgtSpeed = 0.14;
-        break;
-      case M_STARTLE:
-        this.moodTimer = 1.3 + Math.random() * 0.5;
-        this.tgtAlign = 1.9;
-        this.tgtCoh = 1.0;
-        this.tgtMill = 0;
-        this.tgtDrive = 0.9;
-        this.tgtSpeed = 1.0;
-        break;
-      case M_CONTRACT: {
-        // The school draws in on itself: cohesion swells, the shared will
-        // slackens, a slight swirl keeps the condensing body alive.
-        // Personal space never gives (relaxing it crushed the GPU school
-        // into one glowing mass); arrival damping bounds the squeeze.
-        const c = P.collapse;
-        this.tgtAlign = 0.7;
-        this.tgtMill = 0.25;
-        this.tgtDrive = 0.25;
-        if (this.contractFromAlarm) {
-          // After a scare the whole school balls up: shorter, harder, and
-          // the herd drive surges.
-          this.contractFromAlarm = false;
-          this.moodTimer = (1.6 + Math.random() * 1.0) / tempo;
-          this.tgtCoh = 1.0 + 1.4 * c;
-          this.tgtSpeed = 0.45;
-          this.tgtHerd = 1 + 2.5 * c;
-        } else {
-          this.moodTimer = (2.2 + Math.random() * 1.8) / tempo;
-          this.tgtCoh = 1.0 + 0.9 * c;
-          this.tgtSpeed = 0.35;
-          this.tgtHerd = 1 + 1.2 * c;
-        }
-        break;
-      }
-    }
-    if (popAfterContract) this.tgtSep = 1.25;
-  }
-
-  private pickNextMood(): number {
-    // Collapse diverts a share of cruise/mill exits into a contraction.
-    // No draw at 0: v3's FSM, untouched.
-    const c = this.params.collapse;
-    if (
-      c > 0 &&
-      (this.mood === M_CRUISE || this.mood === M_MILL) &&
-      Math.random() < Math.min(0.5, 0.2 * c)
-    ) {
-      return M_CONTRACT;
-    }
-    const r = Math.random();
-    switch (this.mood) {
-      case M_CRUISE:
-        // Turns chain through cruise; after two in a row the school does
-        // something else first (back-to-back turns read as disruptive).
-        if (this.turnsInARow >= 2) {
-          this.turnsInARow = 0;
-          return r < 0.5 ? M_MILL : M_HOVER;
-        }
-        return r < 0.5 ? M_TURN : r < 0.72 ? M_MILL : M_HOVER;
-      case M_TURN:
-        return M_CRUISE;
-      case M_MILL:
-        return r < 0.55 ? M_TURN : r < 0.75 ? M_HOVER : M_CRUISE;
-      case M_HOVER:
-        return r < 0.55 ? M_CRUISE : M_TURN;
-      case M_CONTRACT:
-        // Release into cruise, not a turn: contract → turn → cruise → turn
-        // chained into near-continuous turning.
-        return M_CRUISE;
-      default:
-        return M_CRUISE;
-    }
-  }
-
-  private pickNewHeading(minDeg: number, maxDeg: number): void {
-    const ang =
-      ((minDeg + Math.random() * (maxDeg - minDeg)) * Math.PI) / 180 *
-      (Math.random() < 0.5 ? -1 : 1);
-    const c = Math.cos(ang);
-    const s = Math.sin(ang);
-    const hx = this.headX * c - this.headY * s;
-    const hy = this.headX * s + this.headY * c;
-    // Pitch scales with roamDepth (1 = v3's ±0.3).
-    const zd = Math.max(0, Math.min(1, this.params.roamDepth ?? 1));
-    let hz = this.headZ + (Math.random() - 0.5) * 0.4 * zd;
-    hz = Math.max(-0.3 * zd, Math.min(0.3 * zd, hz));
-    const l = Math.sqrt(hx * hx + hy * hy + hz * hz) || 1;
-    this.headX = hx / l;
-    this.headY = hy / l;
-    this.headZ = hz / l;
-  }
 
   /**
    * Seed a turn through a vanguard: one pocket darts onto the new heading
@@ -1468,7 +1180,7 @@ export class ParticleSystem implements SwarmSystem {
    * falloff and no glow: a hard disc darting and lighting up together read
    * as "a perfect circle turning" once the school became a sheet.
    */
-  private seedTurnVanguard(leader: number): void {
+  protected seedTurnVanguard(leader: number): void {
     const lx = this.pos[leader * 3];
     const ly = this.pos[leader * 3 + 1];
     const lz = this.pos[leader * 3 + 2];
@@ -1490,7 +1202,7 @@ export class ParticleSystem implements SwarmSystem {
 
   /** One arrival time per flock member, fixed at the start of the bend.
    * FLOCK has no expiry, so its timer is free until it changes mode. */
-  private seedBankingTurn(): void {
+  protected seedBankingTurn(): void {
     const [x, y, z] = turnOrigin(
       this.centroidX, this.centroidY, this.centroidZ, this.rmsRadius,
       this.turnOldX, this.turnOldY, this.arc,
@@ -1502,104 +1214,6 @@ export class ParticleSystem implements SwarmSystem {
       this.modeTimer[i] = GPU_TUNING.turnArcSeconds + lag / GPU_TUNING.turnWaveSpeed;
       if (lag < 0.5) this.gaitClock[i] = GPU_TUNING.strokeDuration + 0.24 * this.seeds[i];
     }
-  }
-
-  private updateDirector(dt: number, homeX: number, homeY: number): void {
-    const P = this.params;
-
-    // Spontaneous false alarms.
-    this.startleClock -= dt;
-    if (this.startleClock <= 0) {
-      this.startleClock = (14 + Math.random() * 26) / Math.max(0.05, P.startle);
-      if (P.startle > 0.02 && this.mood !== M_STARTLE) this.startle();
-    }
-
-    // Resting shivers: per-fish fear and a dart, never a mood change.
-    const shiver = P.shiver ?? 0;
-    if (shiver > 0.02) {
-      this.shiverClock -= dt;
-      if (this.shiverClock <= 0) {
-        this.shiverClock = (6 + Math.random() * 6) / Math.max(0.05, shiver);
-        this.spawnShiver();
-      }
-    }
-
-    // The front keeps growing after the turn mood ends until it has
-    // crossed the school; a new turn re-arms it from zero.
-    if (this.turnActive > 0) {
-      this.turnRadius += GPU_TUNING.turnWaveSpeed * dt;
-      if (this.turnRadius > 3.0 * this.rmsRadius + 2) this.turnActive = 0;
-    }
-    this.moodTimer -= dt;
-    if (this.moodTimer <= 0) {
-      // Pinned: re-enter so turn keeps turning and contract keeps contracting.
-      if (this.forced !== null) this.enterForced();
-      else this.enterMood(this.mood === M_STARTLE ? M_CRUISE : this.pickNextMood());
-    }
-
-    // Alarm collapse: once a real scare subsides (alarm under half its
-    // recent peak), the school collapses in on itself. Unreachable at
-    // collapse 0.
-    this.alarm += (this.meanFear - this.alarm) * (1 - Math.exp(-dt / 0.15));
-    this.alarmPeak += (this.alarm - this.alarmPeak) * (1 - Math.exp(-dt));
-    if (this.alarm > this.alarmPeak) this.alarmPeak = this.alarm;
-    this.alarmCooldown -= dt;
-    if (
-      P.collapse > 0 &&
-      this.forced === null &&
-      this.alarmPeak > 0.08 &&
-      this.alarm < 0.5 * this.alarmPeak &&
-      this.mood !== M_CONTRACT &&
-      this.mood !== M_STARTLE &&
-      this.alarmCooldown <= 0
-    ) {
-      // A running turn finishes first: a contraction cutting it short read
-      // as a new turn starting before the last one ended.
-      this.alarmPending = true;
-      this.alarmPeak = this.alarm;
-      this.alarmCooldown = 4;
-    }
-    if (
-      this.alarmPending &&
-      this.mood !== M_TURN &&
-      this.mood !== M_CONTRACT &&
-      this.mood !== M_STARTLE
-    ) {
-      this.alarmPending = false;
-      this.contractFromAlarm = true;
-      this.enterMood(M_CONTRACT);
-    }
-
-    // Bend the heading toward home when the school strays — it turns back
-    // because it "decides" to, no invisible walls.
-    const hx = homeX - this.centroidX;
-    const hy = homeY - this.centroidY;
-    const hd = Math.sqrt(hx * hx + hy * hy);
-    const R = P.containRadius;
-    if (hd > R * 0.4) {
-      const k = Math.min(1, ((hd - R * 0.4) / R) * dt * 2.8);
-      const nx = this.headX + (hx / hd - this.headX) * k;
-      const ny = this.headY + (hy / hd - this.headY) * k;
-      const nz = this.headZ * (1 - k * 0.5);
-      const l = Math.sqrt(nx * nx + ny * ny + nz * nz) || 1;
-      this.headX = nx / l;
-      this.headY = ny / l;
-      this.headZ = nz / l;
-    }
-
-    // Ease the live multipliers toward the mood's targets.
-    const k = 1 - Math.exp(-dt * 1.6);
-    this.dirAlign += (this.tgtAlign - this.dirAlign) * k;
-    this.dirCoh += (this.tgtCoh - this.dirCoh) * k;
-    this.dirMill += (this.tgtMill - this.dirMill) * k;
-    this.dirDrive += (this.tgtDrive - this.dirDrive) * k;
-    this.dirSpeed += (this.tgtSpeed - this.dirSpeed) * k;
-    // Snap home so an idle lever leaves separation and herd at exactly the
-    // user's weight (the ease alone only approaches it).
-    this.dirSep += (this.tgtSep - this.dirSep) * k;
-    if (Math.abs(this.tgtSep - this.dirSep) < 1e-4) this.dirSep = this.tgtSep;
-    this.dirHerd += (this.tgtHerd - this.dirHerd) * k;
-    if (Math.abs(this.tgtHerd - this.dirHerd) < 1e-4) this.dirHerd = this.tgtHerd;
   }
 
   // ------------------------------------------------------------------
@@ -2253,23 +1867,7 @@ export class ParticleSystem implements SwarmSystem {
     this.frRoamY = targetY + this.evadeY;
     this.frRoamZ = targetZ + this.evadeZ;
 
-    // The school's mind: moods, heading, false alarms.
-    this.updateDirector(dt, targetX, targetY);
-
-    // Bend the heading away from the predator, like the home bend.
-    if (evW > 0) {
-      const xl = Math.hypot(evNX, evNY);
-      if (xl > 1e-6) {
-        const k = Math.min(1, evW * dt * 4);
-        const nx = this.headX + (evNX / xl - this.headX) * k;
-        const ny = this.headY + (evNY / xl - this.headY) * k;
-        const nz = this.headZ * (1 - k * 0.5);
-        const l = Math.sqrt(nx * nx + ny * ny + nz * nz) || 1;
-        this.headX = nx / l;
-        this.headY = ny / l;
-        this.headZ = nz / l;
-      }
-    }
+    this.updateDirector(dt, targetX - this.centroidX, targetY - this.centroidY, evW, evNX, evNY);
   }
 
   /** The school's frame constants, once the director has moved. */
@@ -2312,7 +1910,6 @@ export class ParticleSystem implements SwarmSystem {
     // fish) reaches a fish it keeps the old heading, so the turn is led by
     // a small group and spreads by alignment. Last frame's leader position.
     const pos = this.pos;
-    this.arc = turnArc(this.turnOldX, this.turnOldY, this.headX, this.headY, this.arc);
     const turnOn = !P.swim && this.turnActive > 0 && this.turnIndex < this.count;
     this.frTurnOn = turnOn ? 1 : 0;
     this.frTcx = turnOn ? pos[this.turnIndex * 3] : 0;

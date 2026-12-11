@@ -1,6 +1,6 @@
 import type { SwarmSystem } from "./system";
-import { DEFAULT_PARAMS, PALETTES, STYLES, type PaletteName, type StyleName, type SwarmParams } from "./params";
-import { DEFAULT_PRESETS, PRESET_REGISTRY, type PresetCategory } from "./presets";
+import { PALETTES, STYLES, type PaletteName, type StyleName, type SwarmParams } from "./params";
+import { PRESET_REGISTRY, type PresetCategory } from "./presets";
 
 const CATEGORY_LABELS: Record<PresetCategory, string> = {
   motion: "Movement",
@@ -247,6 +247,7 @@ const CSS = `
 const PANEL_STORAGE_KEY = "olle-biolume-gpu-v1";
 
 export interface DevPanelOptions {
+  onReset: () => void;
   storageKey?: string;
   startOpen?: boolean;
   /** Count slider range — the GPU backend raises the ceiling far above v3. */
@@ -257,7 +258,7 @@ export interface DevPanelOptions {
   backendLabel?: string;
 }
 
-/** Self-contained dev control panel. `new DevPanel(system)` and done. */
+/** Live tuning controls. The host supplies the backend-specific reset. */
 export class DevPanel {
   private system: SwarmSystem;
   private storageKey: string;
@@ -265,7 +266,6 @@ export class DevPanel {
   private toggleBtn: HTMLButtonElement;
   private fpsEl!: HTMLSpanElement;
   private descEl!: HTMLDivElement;
-  private legacyEl: HTMLDetailsElement | null = null;
   private sliderInputs = new Map<string, { input: HTMLInputElement; out: HTMLOutputElement }>();
   private presetBtns = new Map<string, HTMLButtonElement>();
   private styleSel!: HTMLSelectElement;
@@ -281,10 +281,8 @@ export class DevPanel {
   private opts: Required<Pick<DevPanelOptions, "countMin" | "countMax" | "countStep" | "backendLabel">>;
   private moodBtns = new Map<string | null, HTMLButtonElement>();
   private moodNow: HTMLDivElement | null = null;
-  /** Set by installFeelSwitcher: Reset lands on the shipped feel, not bare v3 defaults. */
-  onReset?: () => void;
 
-  constructor(system: SwarmSystem, options: DevPanelOptions = {}) {
+  constructor(system: SwarmSystem, options: DevPanelOptions) {
     this.system = system;
     this.storageKey = options.storageKey ?? PANEL_STORAGE_KEY;
     this.opts = {
@@ -317,7 +315,7 @@ export class DevPanel {
 
     this.root = document.createElement("div");
     this.root.className = "blm-panel";
-    this.build();
+    this.build(options.onReset);
     document.body.appendChild(this.root);
 
     const startOpen = options.startOpen ?? window.innerWidth >= 900;
@@ -352,14 +350,6 @@ export class DevPanel {
     this.moodNow.textContent = `now: ${this.system.moodName}`;
   }
 
-  /** The Feel A/B row is gone (one shipped feel); kept as a no-op for callers. */
-  setFeelName(_name: string | null): void {}
-
-  /** The count slider's range - feels clamp their count to it (CPU stays small). */
-  get countRange(): { min: number; max: number } {
-    return { min: this.opts.countMin, max: this.opts.countMax };
-  }
-
   dispose(): void {
     // A pending count debounce would resize a system that is being torn down.
     window.clearTimeout(this.rebuildTimer);
@@ -370,7 +360,7 @@ export class DevPanel {
 
   // ------------------------------------------------------------------
 
-  private build(): void {
+  private build(onReset: () => void): void {
     const sys = this.system;
     const root = this.root;
 
@@ -398,7 +388,13 @@ export class DevPanel {
     headRight.appendChild(this.fpsEl);
     head.appendChild(headRight);
     root.appendChild(head);
-    applyDescs(localStorage.getItem(descKey) !== "0");
+    let descriptions = true;
+    try {
+      descriptions = localStorage.getItem(descKey) !== "0";
+    } catch {
+      /* storage blocked */
+    }
+    applyDescs(descriptions);
 
     // Mood - pin the director to one mood to judge it in isolation. A test
     // control only: never saved to localStorage or snapshots.
@@ -422,16 +418,13 @@ export class DevPanel {
       this.syncMood();
     }
 
-    // v3 presets, folded away: they are whole-category resets (motion or
-    // reaction keys back to a v3 set, the fork's levers in that category
-    // to 0), not modifiers of the active feel. The owner mistook them for
-    // modifiers, so they live at the bottom under a collapsed heading.
+    // Whole-category presets live below the individual sliders.
     const legacy = document.createElement("details");
     const legacySummary = document.createElement("summary");
     legacySummary.textContent = "v3 presets (reset a whole category)";
     legacy.appendChild(legacySummary);
     legacy.appendChild(el("div", "blm-group-desc",
-      "Movement resets every motion slider (collapse, shape, herd, shiver, sheet included) to a v3 set; Reactions does the same for the predator and cascade sliders. They do not combine with a feel - pick the feel again above to get it back."));
+      "Movement replaces all motion settings, including Swimming. Reactions replaces the predator and cascade settings. Reset restores the shipped feel."));
     for (const cat of Object.keys(PRESET_REGISTRY) as PresetCategory[]) {
       legacy.appendChild(el("div", "blm-sub", CATEGORY_LABELS[cat]));
       const grid = el("div", "blm-presets");
@@ -450,8 +443,6 @@ export class DevPanel {
     }
     this.descEl = el("div", "blm-desc", "style & palette below · sliders are the feel") as HTMLDivElement;
     root.appendChild(this.descEl);
-    // Appended after the slider groups (see the end of build()).
-    this.legacyEl = legacy;
 
     // Style / palette selects
     const selects = el("div", "blm-selects");
@@ -529,13 +520,13 @@ export class DevPanel {
       }
       root.appendChild(details);
     }
-    if (this.legacyEl) root.appendChild(this.legacyEl);
+    root.appendChild(legacy);
 
     // Actions
     const actions = el("div", "blm-actions");
     actions.appendChild(
       this.makeAction("💥 Burst", () => sys.burst(),
-        "Detonate a chain reaction at the cursor (same as clicking the swarm)"),
+        "Detonate a chain reaction at the cursor"),
     );
     actions.appendChild(
       this.makeAction("⚡ Startle", () => sys.startle(),
@@ -547,29 +538,13 @@ export class DevPanel {
     );
     actions.appendChild(
       this.makeAction("↺ Reset", () => {
-        // Every key, not just the preset-owned ones: a feel or slider tweak
-        // outside the presets' keys would otherwise survive the reset.
-        Object.assign(sys.params, DEFAULT_PARAMS);
-        sys.setPalette("emerald");
-        sys.setAccent?.(null);
-        sys.setBase?.(null);
-        sys.setStyle("glow");
-        for (const [cat, name] of Object.entries(DEFAULT_PRESETS)) {
-          sys.applyPreset(cat as PresetCategory, name);
-        }
-        this.descEl.textContent = "mix a movement with a reaction · style & palette below";
-        // Drop the feel selection too, or a reload would re-apply it.
-        this.setFeelName(null);
-        const query = new URLSearchParams(location.search);
-        if (query.has("feel")) {
-          query.delete("feel");
-          const qs = query.toString();
-          history.replaceState(history.state, "", `${location.pathname}${qs ? "?" + qs : ""}${location.hash}`);
-        }
+        window.clearTimeout(this.rebuildTimer);
+        sys.forceMood?.(null);
+        this.syncMood();
+        onReset();
+        this.descEl.textContent = "style & palette below · sliders are the feel";
         this.refresh();
-        // Back to the shipped feel; the callback re-highlights it.
-        this.onReset?.();
-      }, "Restore all settings to defaults and clear saved tuning"),
+      }, "Restore the shipped feel"),
     );
     actions.appendChild(
       this.makeAction("⧉ Copy JSON", (btn) => {
@@ -582,13 +557,12 @@ export class DevPanel {
     );
     actions.appendChild(
       this.makeAction("⤓ Save feel…", () => this.saveFeel(),
-        "Download the current settings as <name>.json - drop it into snapshots/ to make it a Feel A/B button"),
+        "Save as snapshots/<name>.json to load with ?feel=<name>"),
     );
     root.appendChild(actions);
 
-    const foot = this.opts.backendLabel
-      ? `${this.opts.backendLabel} · press D to toggle · settings auto-save`
-      : "press D to toggle · settings auto-save";
+    const foot = [this.opts.backendLabel, "press D to toggle", "Save feel to keep changes"]
+      .filter(Boolean).join(" · ");
     root.appendChild(el("div", "blm-foot", foot));
 
     this.refresh();

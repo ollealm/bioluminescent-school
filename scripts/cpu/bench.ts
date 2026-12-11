@@ -7,22 +7,14 @@
 // JavaScriptCore is the one to watch: a long update() fell to its slow tier
 // on mood switches and stayed there (22-35 ms vs 3.7 ms here; 40-80 ms vs
 // 5 ms on iPhones), which V8 never showed. macOS's jsc reproduces it.
-import * as THREE from "three";
-import { ParticleSystem } from "../../src/cpu/ParticleSystem";
-import snap from "../../snapshots/olle-work.json";
+import { createSchool } from "./school";
 
 const g = globalThis as any;
 const now: () => number = g.preciseTime ? () => g.preciseTime() * 1000 : () => performance.now();
 const log: (s: string) => void = g.print ?? ((s: string) => console.log(s));
 if (!g.performance) g.performance = { now };
 
-const sys = new ParticleSystem(new THREE.Scene(), { count: 2200, capacity: 8000 });
-// As src/feel.ts does on the CPU backend: no GPU count, then the cpu block.
-const { count: _gpuCount, cpu, ...rest } = snap as any;
-sys.applySnapshot(rest);
-const { count: _cpuCount, ...cpuParams } = cpu;
-Object.assign(sys.params, cpuParams);
-if (sys.getCount() !== 2200) sys.resize(2200);
+const sys = createSchool(true);
 const dt = 1 / 60;
 const seg = (label: string, frames: number) => {
   const t0 = now();

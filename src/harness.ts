@@ -33,23 +33,19 @@ export interface HarnessReport {
   outburstOutwardFrac: number;
   /** Fraction moving inward ~0.3 s into a forced inburst. Healthy ≳ 0.55. */
   inburstInwardFrac: number;
-  /** Mean dot(velocity, predator travel dir) among feared particles. Healthy < −0.2. */
+  /** Travel-direction dots for the whole sweep and its wake. Mood-dependent. */
   fountainDot: number;
-  /**
-   * Same, restricted to feared particles *behind* the predator — the
-   * "part and drop behind" beat. Under the GPU fork's hunter wedge the
-   * aggregate fountainDot cancels toward 0 by construction (prey ahead of
-   * the lunge is herded forward-sideways before it parts), so this is the
-   * signature to hold < −0.2 there. On the CPU reference both read alike.
-   */
   fountainBehindDot: number;
-  /** Particles left inside mouseRadius after the pointer parks 1.5 s. Healthy: ~0 (a mid-school park at 50k may still be evacuating). */
+  /** Peak fraction with fear > 0.1 during the sweep through the school. */
+  sweepPeakPanicFrac: number;
+  /** Count inside the pointer radius immediately before the park. */
+  predatorContact: number;
+  /** Inside after 1.5 s and 3 s. Both are -1 if contact was too sparse. */
   predatorVacancy: number;
-  /** Same count after 3 s — the settled, density-independent verdict. */
   predatorVacancy3s: number;
-  /** Fraction of the school with fear > 0.1 after the park. Healthy ≳ 0.2. */
+  /** Park reading at 1.5 s, or -1 if contact was too sparse. */
   panicFrac: number;
-  /** Distinct director moods seen. Healthy: all 5. */
+  /** Distinct director moods seen. Six are available with collapse enabled. */
   moodsSeen: string[];
   /** Min/max of the ~1 s-averaged mean speed. Healthy: max ≳ 2× min. */
   meanSpeedRange: [number, number];
@@ -192,11 +188,62 @@ function radialOutwardFrac(s: ProbeState, n: number): number {
   return total > 0 ? out / total : 0;
 }
 
-/** Run every probe and return the report. */
+function panicFraction(state: ProbeState, n: number): number {
+  let panicked = 0;
+  for (let i = 0; i < n; i++) if (state.fear[i] > 0.1) panicked++;
+  return panicked / n;
+}
+
+/** Both cameras project the pointer onto a plane through the school. Read
+ * the top-right corner once to convert the live centroid to pointer units
+ * without duplicating camera or aspect math. No simulation step runs here. */
+async function schoolCenter(sys: SwarmSystem, probe: Probe) {
+  sys.updateMousePosition({ x: 1, y: 1 });
+  const state = await probe.read();
+  const [x, y] = centroidOf(state, stateCount(sys, state));
+  sys.clearPointer();
+  return { x: x / state.pointer.x, y: y / state.pointer.y };
+}
+
+/** A sparse or missed park cannot establish how well the school clears. */
+async function parkPredator(sys: SwarmSystem, probe: Probe) {
+  sys.updateMousePosition(await schoolCenter(sys, probe));
+  const before = await probe.read();
+  const { x, y, z } = before.pointer;
+  const r2 = sys.params.mouseRadius ** 2;
+  const countInside = (state: ProbeState): number => {
+    const n = stateCount(sys, state);
+    let inside = 0;
+    for (let i = 0; i < n; i++) {
+      const dx = state.pos[i * 3] - x;
+      const dy = state.pos[i * 3 + 1] - y;
+      const dz = state.pos[i * 3 + 2] - z;
+      if (dx * dx + dy * dy + dz * dz < r2) inside++;
+    }
+    return inside;
+  };
+  const contact = countInside(before);
+  const valid = contact >= Math.max(10, stateCount(sys, before) * 0.002);
+  return { contact, valid, countInside };
+}
+
+/** Leave controls and density intact even if a readback fails mid-probe. */
 export async function runHarness(opts: HarnessOptions): Promise<HarnessReport> {
   const sys = opts.system;
+  const saved = { ...sys.params };
+  const count = sys.getCount();
+  try {
+    return await measureSchool(opts, saved);
+  } finally {
+    Object.assign(sys.params, saved);
+    sys.clearPointer();
+    if (sys.getCount() !== count) sys.rebuild(count);
+  }
+}
+
+async function measureSchool(opts: HarnessOptions, saved: SwarmSystem["params"]): Promise<HarnessReport> {
+  const sys = opts.system;
   const probe = makeProbe(sys);
-  const n = opts.count ?? sys.getCount();
   const moodSeconds = opts.moodSeconds ?? 120;
   const P = sys.params;
 
@@ -206,13 +253,6 @@ export async function runHarness(opts: HarnessOptions): Promise<HarnessReport> {
   // or shivers: both send fish home, and a fish rejoining the school glows
   // at energy 0.5. The burst lands on the school's mean position, not a
   // fixed screen point the roaming school may have left.
-  const saved = {
-    spontaneous: P.spontaneous,
-    startle: P.startle,
-    mouseRadius: P.mouseRadius,
-    wanderRate: P.wanderRate,
-    shiver: P.shiver,
-  };
   P.spontaneous = 0;
   P.startle = 0;
   P.mouseRadius = 4;
@@ -221,18 +261,11 @@ export async function runHarness(opts: HarnessOptions): Promise<HarnessReport> {
   // A pointer left active (the mouse over the page when the harness was
   // started) survives rebuild and would steer the whole cascade probe.
   sys.clearPointer();
-  sys.rebuild(n);
+  sys.rebuild(opts.count ?? sys.getCount());
+  const n = sys.getCount();
   await stepFlushed(sys, probe, 480);
-  {
-    const s0 = await probe.read();
-    let cx = 0, cy = 0, cz = 0;
-    for (let i = 0; i < n; i++) {
-      cx += s0.pos[i * 3];
-      cy += s0.pos[i * 3 + 1];
-      cz += s0.pos[i * 3 + 2];
-    }
-    sys.burst({ x: cx / n, y: cy / n, z: cz / n });
-  }
+  const [x, y, z] = centroidOf(await probe.read(), n);
+  sys.burst({ x, y, z });
   // The GPU applies the burst inside the next update, so sample the seed
   // one frame in (the reference sampled synchronously; one 60th of decay
   // does not change the story).
@@ -250,11 +283,7 @@ export async function runHarness(opts: HarnessOptions): Promise<HarnessReport> {
   // Extinct = nothing left that can ignite a neighbor. The 0.3 "lit" bar
   // also counted rejoin glows (0.5), which no cascade grows from.
   const cascadeDied = litCount(await probe.read(), n, TUNING.contagiousAbove) === 0;
-  P.spontaneous = saved.spontaneous;
-  P.startle = saved.startle;
-  P.mouseRadius = saved.mouseRadius;
-  P.wanderRate = saved.wanderRate;
-  P.shiver = saved.shiver;
+  Object.assign(P, saved);
 
   // --- Inburst coherence ---
   // Deviation from the v3 harness: measure on a fresh, settled field. The
@@ -262,9 +291,6 @@ export async function runHarness(opts: HarnessOptions): Promise<HarnessReport> {
   // 2.6k but at 50k (with the §4.3-rescaled refractory) leaves a large
   // partially-refractory population that starves the seeds and reduces the
   // measurement to a handful of coin-flip particles.
-  const savedInburst = P.inburst;
-  const savedSpont = P.spontaneous;
-  const savedStartle = P.startle;
   P.inburst = 1;
   P.spontaneous = 0;
   P.startle = 0;
@@ -278,18 +304,24 @@ export async function runHarness(opts: HarnessOptions): Promise<HarnessReport> {
   P.spontaneous = 0;
   step(sys, 18);
   const inburstInwardFrac = 1 - radialOutwardFrac(await probe.read(), n);
-  P.inburst = savedInburst;
-  P.spontaneous = savedSpont;
-  P.startle = savedStartle;
+  Object.assign(P, saved);
 
-  // --- Predator: fountain maneuver during a sweep (+x travel) ---
+  // Isolate predator fear from unrelated alarms and follow the school,
+  // which can have moved well away from screen center during settling.
+  P.startle = 0;
+  P.shiver = 0;
   sys.rebuild(n);
   await stepFlushed(sys, probe, 480);
+  const center = await schoolCenter(sys, probe);
+  let sweepPeakPanicFrac = 0;
   for (let k = 0; k < 30; k++) {
-    sys.updateMousePosition({ x: -0.6 + k * 0.04, y: 0 });
+    sys.updateMousePosition({ x: center.x - 0.6 + k * 0.04, y: center.y });
     sys.update(DT);
+    if (k % 3 === 2) {
+      st = await probe.read();
+      sweepPeakPanicFrac = Math.max(sweepPeakPanicFrac, panicFraction(st, n));
+    }
   }
-  st = await probe.read();
   let dotSum = 0;
   let feared = 0;
   let behindSum = 0;
@@ -308,37 +340,21 @@ export async function runHarness(opts: HarnessOptions): Promise<HarnessReport> {
   }
   const fountainDot = feared > 0 ? dotSum / feared : 0;
   const fountainBehindDot = behindN > 0 ? behindSum / behindN : 0;
-  // Probe hygiene (v3 quirk that bites harder at 50k): without this the
-  // vacancy probe settles around the sweep's stale active pointer and the
-  // park begins with a violent pointer jump.
   sys.clearPointer();
 
-  // --- Predator: parked-pointer vacancy + panic reach ---
-  // Measured at the reference's 1.5 s mark and again at 3 s: evacuating a
-  // 20× denser crowd is diffusion-limited, so a mid-school park may still
-  // be clearing at 1.5 s. The 3 s mark is the settled truth at any density.
+  // The park answers a separate question. Keep the 1.5 s reading for
+  // historical comparisons and report how much contact it began with.
   sys.rebuild(n);
   await stepFlushed(sys, probe, 480);
-  sys.updateMousePosition({ x: 0, y: 0 });
+  const park = await parkPredator(sys, probe);
   await stepFlushed(sys, probe, 90);
   st = await probe.read();
-  const countInside = (s: ProbeState): number => {
-    let inside = 0;
-    for (let i = 0; i < n; i++) {
-      const dx = s.pos[i * 3] - s.pointer.x;
-      const dy = s.pos[i * 3 + 1] - s.pointer.y;
-      const dz = s.pos[i * 3 + 2] - s.pointer.z;
-      if (Math.sqrt(dx * dx + dy * dy + dz * dz) < P.mouseRadius) inside++;
-    }
-    return inside;
-  };
-  const predatorVacancy = countInside(st);
-  let panicked = 0;
-  for (let i = 0; i < n; i++) if (st.fear[i] > 0.1) panicked++;
-  const panicFrac = panicked / n;
+  const predatorVacancy = park.valid ? park.countInside(st) : -1;
+  const panicFrac = park.valid ? panicFraction(st, n) : -1;
   await stepFlushed(sys, probe, 90);
-  const predatorVacancy3s = countInside(await probe.read());
+  const predatorVacancy3s = park.valid ? park.countInside(await probe.read()) : -1;
   sys.clearPointer();
+  Object.assign(P, saved);
 
   // --- Director: moods, speed dynamics, glow discipline ---
   sys.rebuild(n);
@@ -384,6 +400,8 @@ export async function runHarness(opts: HarnessOptions): Promise<HarnessReport> {
     inburstInwardFrac: Number(inburstInwardFrac.toFixed(2)),
     fountainDot: Number(fountainDot.toFixed(2)),
     fountainBehindDot: Number(fountainBehindDot.toFixed(2)),
+    sweepPeakPanicFrac: Number(sweepPeakPanicFrac.toFixed(3)),
+    predatorContact: park.contact,
     predatorVacancy,
     predatorVacancy3s,
     panicFrac: Number(panicFrac.toFixed(2)),
@@ -731,56 +749,33 @@ function breathingOf(
 }
 
 /**
- * The "closes up behind" beat: park the predator at NDC (0,0) - as the
- * vacancy probe does - for 2 s, release it, and time how long the vacated
- * sphere takes to refill to 70% of its pre-park headcount (cap 8 s).
+ * Park the predator at the live school center for 2 s, release it,
+ * and time how long the vacated sphere takes to refill to 70% of its
+ * pre-park headcount (cap 8 s).
  * Returns -1 when skipped (school off the park point or too sparse there)
  * and -2 when the park never cleared the sphere below that 70% mark.
  */
 async function refillProbe(sys: SwarmSystem, probe: Probe): Promise<number> {
-  const P = sys.params;
   const CAP_S = 8;
   const CHECK_FRAMES = 6; // 0.1 s resolution
   sys.clearPointer();
-  // updateMousePosition projects synchronously on both backends, so one
-  // read now gives the pre-park positions *and* the park point together.
-  sys.updateMousePosition({ x: 0, y: 0 });
-  const before = await probe.read();
-  const park = { x: before.pointer.x, y: before.pointer.y, z: before.pointer.z };
-  const n0 = stateCount(sys, before);
-  const c = centroidOf(before, n0);
-  const off = Math.hypot(c[0] - park.x, c[1] - park.y, c[2] - park.z);
-  const countInside = (s: ProbeState): number => {
-    const n = stateCount(sys, s);
-    const r2 = P.mouseRadius * P.mouseRadius;
-    let inside = 0;
-    for (let i = 0; i < n; i++) {
-      const dx = s.pos[i * 3] - park.x;
-      const dy = s.pos[i * 3 + 1] - park.y;
-      const dz = s.pos[i * 3 + 2] - park.z;
-      if (dx * dx + dy * dy + dz * dz < r2) inside++;
-    }
-    return inside;
-  };
-  const pre = countInside(before);
-  // Too sparse around the park point and "refilled" is just noise.
-  const minPre = Math.max(10, n0 * 0.002);
-  if (off > P.containRadius || pre < minPre) {
+  let park: Awaited<ReturnType<typeof parkPredator>>;
+  let parked: number;
+  try {
+    park = await parkPredator(sys, probe);
+    if (!park.valid) return -1;
+    await stepFlushed(sys, probe, 120);
+    parked = park.countInside(await probe.read());
+  } finally {
     sys.clearPointer();
-    return -1;
   }
-  await stepFlushed(sys, probe, 120);
-  const target = 0.7 * pre;
-  // Already "refilled" at release means the hole never opened: timing it
-  // would report an instant 0.1 s refill for a predator nobody fled.
-  const parked = countInside(await probe.read());
-  sys.clearPointer();
+  const target = 0.7 * park.contact;
   if (parked >= target) return -2;
   let frames = 0;
   while (frames < CAP_S * 60) {
     await stepFlushed(sys, probe, CHECK_FRAMES);
     frames += CHECK_FRAMES;
-    if (countInside(await probe.read()) >= target) return frames / 60;
+    if (park.countInside(await probe.read()) >= target) return frames / 60;
   }
   return CAP_S;
 }

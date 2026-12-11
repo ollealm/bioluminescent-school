@@ -283,6 +283,8 @@ export const GPU_TUNING = {
   lureGain: 0.22,
   lureHold: 1.3,
   lureWaveSpeed: 20,
+  /** Chance of recruitment in 1/60 s once the wave reaches a curious fish. */
+  lureP: 0.25,
   lureBase: 6,
   lureStep: 0.3,
   lureInside: 3,
@@ -314,7 +316,7 @@ export const GPU_TUNING = {
    * The click's light: a spark leaves the click toward the school (within
    * ±sparkSpread rad of its center), travels at sparkSpeed u/s with a slow
    * meander, and fish within sparkRadius of it flash with probability
-   * sparkP per frame (about a quarter of the fish it passes): a thin line
+   * sparkP per 1/60 s (about a quarter of the fish it passes): a thin line
    * of single flashes running through the school in one direction. Its
    * flashes don't spread (no bubble, no contagion) and part the fish only
    * sparkDart u/s off its path. It ends

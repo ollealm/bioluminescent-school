@@ -27,6 +27,7 @@ before light).
 npm install
 npm run dev        # http://localhost:5209
 npm run typecheck
+npm test           # browser regression tests using installed Google Chrome
 npm run build      # static bundle in dist/
 ```
 
@@ -75,16 +76,19 @@ the CPU fallback.
   rest is a *strike*. **Click** is a lure: a few curious fish come
   over, more and faster the longer you keep clicking, and a spark of
   light runs from the click through the school. They lose interest 1–3 s
-  after the last click, and flee once the cursor moves off it. (The CPU
-  fallback answers a click with a light cascade.)
+  after the last click, and flee once the cursor moves off it. Lifting a
+  finger releases the predator while the lure runs its course. The CPU
+  fallback answers a click or tap with a light cascade.
 - **D** opens the dev panel: presets, palettes, every slider, mood pins,
   and *Save feel…*. Under *School behavior*, switch *Swimming* from 1 to 0
   to compare the original motion and glow without restarting the school.
 - URL parameters: `?feel=<name>` boots a feel (default `olle-work`, the
   shipped one; `site-default` is the v3 state), `?backend=cpu` forces the
   fallback, `?count=N` sets the particle count (default 25,000 on
-  desktop, 20,000 on touch devices; the governor still steps it down on
-  a slow device), `?governOff` turns the governor off and pins the count,
+  desktop, 20,000 on touch devices). The CPU fallback uses 2,500 and
+  2,200 respectively with the shipped feel and ignores overrides above
+  8,000. The governor still steps the count down on a slow device.
+  `?governOff` turns the governor off and pins the count,
   `?dpr=N` renders at up to N device pixels per CSS pixel (default 2:
   3x phones look and run the same at 2x, on smaller buffers), and `?diag` shows a diagnostics overlay (backend, adapter or fallback
   reason, fps, particle count). A hidden tab stops simulating;
@@ -100,6 +104,7 @@ src/
   system.ts        SwarmSystem: the interface both backends implement
   feel.ts          named feels (snapshots/*.json), ?feel=
   school.ts        mountSchool(): WebGPU detect → gpu/ ; else lazy-load cpu/ (three.js chunk)
+  director.ts      shared moods, heading, alarm response and turn timing
   swim.ts          shared opening formation and turn geometry
   main.ts          the demo page: one mountSchool() call
   governor.ts      adaptive count governor (GPU and CPU meters)
@@ -107,7 +112,7 @@ src/
   review.ts        filmstrip contact sheets for visual review
   DevPanel.ts      the dev panel
   gpu/             the rewrite: no three.js, no dependencies
-    GpuSwarm.ts    host side: director FSM, event queue, uniforms, buffers
+    GpuSwarm.ts    host side: event queue, uniforms, buffers
     wgsl-sim.ts    grid build, event resolve, sim kernel, reductions (WGSL)
     wgsl-render.ts instanced sprites + hue-preserving tonemap (WGSL)
     renderer.ts    HDR pipeline, canvas, brightness budget
@@ -142,7 +147,8 @@ carry a particle index; a one-workgroup resolve pre-pass fills in the
 position on the GPU, so scheduling never waits on a readback. The click
 lure is not an event: its interest, notice wave and spark are uniforms,
 and an atomic counter recruits its fish and reads back how many are
-still curious.
+still curious. The host scales the spark and recruitment probabilities
+with elapsed simulation time, using the original 60 Hz tuning.
 
 **Degrading.** Smooth comes first: a governor cuts the count by a fifth
 (floor 8,000) as soon as a second of frames keeps missing vsync (over 4%,
@@ -156,7 +162,8 @@ single stalled frame never counts.
 No WebGPU, or a software adapter, boots the CPU engine, which the same
 governor runs on its own update time (floor 1,000). A lost GPU device
 re-mounts the backend once with the current state carried over, then
-falls back to the CPU.
+falls back to the CPU. The fallback applies the selected feel's CPU
+settings to unchanged sliders and keeps live edits.
 
 ## How the feel was built
 
@@ -178,10 +185,20 @@ turns and the measurements are in [`docs/NOTES.md`](docs/NOTES.md).
 
 ## Verification
 
+`npm test` runs the browser checks in Chrome via Playwright. They cover
+both renderers, all six moods, touch release, reset, device loss, spark
+timing at 30/60/120 Hz, cascade decay and the predator response. CI runs
+these checks with software rendering alongside typechecking and the build.
+
 `await harness()` in the browser console runs the acceptance probes from
 HANDOFF §6 against either backend (GPU state comes back through buffer
 readbacks) and reports count-valued metrics as fractions too, for
-cross-density comparison. `await feel()` measures the live school for 30 s:
+cross-density comparison. The sweep crosses the live school center and
+reports `sweepPeakPanicFrac` every run. The separate park records the
+initial headcount in `predatorContact`. A value of −1 for vacancy or
+`panicFrac` means contact was too sparse to measure.
+
+`await feel()` measures the live school for 30 s:
 elongation, edge sharpness, breathing, coherence swing. `await __sweep()`
 (a standard predator pass) and `await __filmstrip({ frames, intervalMs,
 path, click })` return one contact-sheet JPEG of the live animation with
@@ -195,8 +212,7 @@ logs the `?diag` overlay instead, `--script` runs any probe).
 JavaScriptCore (macOS's `jsc`), and `sh scripts/cpu/run.sh determinism`
 hashes its state through a scripted session, so a refactor can prove it
 changed nothing. `window.swarm` and
-`window.__render()` are exposed for poking. CI runs `typecheck` and
-`build`.
+`window.__render()` are exposed for poking.
 
 ## Acceptance
 
@@ -219,10 +235,10 @@ was measured with the earlier burst at a fixed screen point.
 | mean-speed swing | 2.6× | 2.6× | 2.4× | ≥ 2× |
 | peak hot-glow (frac) | 0.037 | 0.11 | 0.031 | small |
 
-Panic reach misses its bar and the GPU's hot glow reads high on the
-current feel; both measure the same on the code before the 2026-10-13
-rounds, so they belong to the feel (its fast fear decay and maxSpeed 5),
-not to the engine.
+The historical panic reading sampled fear 1.5 s after parking at screen
+center, when much of the response had already faded or the school could
+have moved away. Use the peak during the sweep for the current HANDOFF §6
+check. The parked readings and fountain direction depend on the mood.
 
 Perf on Apple silicon (M2 Max, Chrome, 2026-10-13): a simulation step
 takes 0.64 ms at 25,000, 1.14 ms at 50,000 and 2.35 ms at 100,000; the

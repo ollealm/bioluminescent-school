@@ -42,10 +42,11 @@ import { GPU_TUNING, TUNING } from "../params";
  *                                        (< 0 = no wave) and recruits wanted)
  *   U[22] spark.xyz, sparkRadius         (the click's light; 0 = no spark)
  *   U[23] lureNear, lureStill, swim, turnArc (signed rotation in radians)
+ *   U[24] spark and lure recruitment probabilities for this step, 0, 0
  */
 
-/** Uniform array length in vec4s (96 floats). Shared with GpuSwarm.ts. */
-export const U_VEC4S = 24;
+/** Uniform array length in vec4s. Shared with GpuSwarm.ts. */
+export const U_VEC4S = 25;
 
 const D = TUNING.gridDim;
 
@@ -518,7 +519,6 @@ const LURE_PULL: f32 = ${GPU_TUNING.lurePull};
 const LURE_LEAVE: f32 = ${GPU_TUNING.lureLeave};
 const LURE_FAR: f32 = ${GPU_TUNING.lureFar};
 const LURE_CLOSE: f32 = ${GPU_TUNING.lureClose};
-const SPARK_P: f32 = ${GPU_TUNING.sparkP};
 const SPARK_DART: f32 = ${GPU_TUNING.sparkDart};
 // pulseSign of a spark flash: it neither spreads nor pushes a bubble.
 const SPARK_SIGN: f32 = 2.0;
@@ -894,7 +894,7 @@ fn simStep(@builtin(global_invocation_id) gid: vec3u) {
   let lureThr = 0.06 + 0.6 * fishHash(i, 11u);
   if (lureWaveR >= 0.0 && mode == FLOCK && fear < 0.1 && lureInterest > lureThr) {
     let dl = pos - lureP;
-    if (dot(dl, dl) < lureWaveR * lureWaveR && rnd(i, 90u) < 0.25
+    if (dot(dl, dl) < lureWaveR * lureWaveR && rnd(i, 90u) < U[24].y
         && atomicLoad(&lureCount[0]) < u32(lureTarget)) {
       if (atomicAdd(&lureCount[0], 1u) < u32(lureTarget)) {
         mode = LURE;
@@ -908,7 +908,7 @@ fn simStep(@builtin(global_invocation_id) gid: vec3u) {
   if (sparkR > 0.0 && !fired && refract <= 0.0 && energy < CONTAGIOUS_ABOVE) {
     let ds = pos - U[22].xyz;
     let dsS = vec3f(ds.x, ds.y, ds.z * 0.45);
-    if (dot(dsS, dsS) < sparkR * sparkR && rnd(i, 91u) < SPARK_P) {
+    if (dot(dsS, dsS) < sparkR * sparkR && rnd(i, 91u) < U[24].x) {
       energy = 1.0;
       fired = true;
       pulse = U[22].xyz;

@@ -17,7 +17,8 @@ import {
 } from "../presets";
 import { baseStops, flashFromBase, hexToRgb, mulberry32 } from "../color";
 import { SNAPSHOT_VERSION, type Snapshot, type SwarmSystem } from "../system";
-import { initialHeading, startSwimming, turnArc, turnOrigin } from "../swim";
+import { SchoolDirector, type Vec3 } from "../director";
+import { startSwimming, turnOrigin } from "../swim";
 import { SwarmCamera } from "./camera";
 import {
   FINE_CELLS,
@@ -32,18 +33,6 @@ import {
 } from "./wgsl-sim";
 import { profileStages, type ProfileOptions, type StageReport } from "./profile";
 import { GpuRenderer } from "./renderer";
-
-// School moods (whole-swarm director) - identical to the CPU reference,
-// plus CONTRACT (GPU-only, the `collapse` lever): the school condenses on
-// its centroid, then releases. Unreachable at collapse 0, so the default
-// FSM is exactly the reference's.
-const M_CRUISE = 0;
-const M_TURN = 1;
-const M_MILL = 2;
-const M_HOVER = 3;
-const M_STARTLE = 4;
-const M_CONTRACT = 5;
-const MOOD_NAMES = ["cruise", "turn", "mill", "hover", "startle", "contract"];
 
 // Event kinds — mirror the EV_* constants in wgsl-sim.ts.
 const EV_BURST = 1;
@@ -64,6 +53,12 @@ const REDUCE_WGS = 64;
 /** Clears the lure's per-frame count of curious fish. */
 const LURE_POP_ZERO = new Uint32Array(1);
 
+/** Preserve the chance of no event over the same elapsed simulation time.
+ * The click effects were tuned at 60 Hz. Compute once per frame on the host. */
+function stepChance(at60Hz: number, dt: number): number {
+  return 1 - (1 - at60Hz) ** (60 * dt);
+}
+
 interface PendingEvent {
   kind: number;
   index?: number;
@@ -73,12 +68,6 @@ interface PendingEvent {
   dir?: [number, number, number];
   sign?: number;
   misc?: [number, number, number, number];
-}
-
-interface Vec3 {
-  x: number;
-  y: number;
-  z: number;
 }
 
 /** Full sim state pulled back to the host — the harness's window in. */
@@ -103,8 +92,7 @@ export interface GpuStateSnapshot {
  * comes back asynchronously, 1–2 frames stale — same semantics as the CPU
  * version's "last frame's centroid").
  */
-export class GpuSwarm implements SwarmSystem {
-  readonly params: SwarmParams;
+export class GpuSwarm extends SchoolDirector implements SwarmSystem {
   presetNames: Record<PresetCategory, string> = { ...DEFAULT_PRESETS };
   paletteName: PaletteName = "emerald";
   styleName: StyleName = "glow";
@@ -114,7 +102,6 @@ export class GpuSwarm implements SwarmSystem {
   generation = 0;
 
   private device: GPUDevice;
-  private count = 0;
   /** Allocated particle slots; count ≤ capacity. Grows only on demand. */
   private capacity = 0;
 
@@ -180,19 +167,9 @@ export class GpuSwarm implements SwarmSystem {
   private staging: { buf: GPUBuffer; state: "free" | "pending" | "mapping" }[] =
     [];
   private centroid: Vec3 = { x: 0, y: 0, z: 0 };
-  private flockN = 0;
   /** GPU-reduced stats, 1–2 frames stale (readback ring). */
   private meanSpeed = 0;
   private hotGlowCount = 0;
-  /** Mean per-fish fear (readback): the director's alarm signal. */
-  private meanFear = 0;
-  /**
-   * RMS distance of flock fish from the centroid (readback, ~2 frames
-   * stale). Seeded with a uniform ball of 0.8 × tank (RMS = R·√(3/5)) until
-   * the first readback lands; set in rebuild() once params exist.
-   */
-  private rmsRadius = 0;
-
   // --- Simulation clock ---
   private time = 0;
   private frame = 0;
@@ -251,101 +228,12 @@ export class GpuSwarm implements SwarmSystem {
   private strikeCooldown = 0;
   private lastSlowTime = 0;
 
-  // --- Swarm director state (identical numbers to the reference) ---
-  private mood = M_CRUISE;
-  private moodTimer = 6;
-  /** Dev test control: pin the director to one mood (index), null = the FSM. */
-  private forced: number | null = null;
-  private headX = 1;
-  private headY = 0;
-  private headZ = 0;
-  // The swimming wave travels from the leading shoulder. The original
-  // wave follows a single vanguard fish (turnIndex).
-  private turnOldX = 1;
-  private turnOldY = 0;
-  private turnOldZ = 0;
-  private turnIndex = 0;
-  private turnRadius = 0;
-  private turnActive = 0;
-  private arc = 0;
-  /** An alarm collapse waiting for a running turn to finish. */
-  private alarmPending = false;
-  /** Consecutive turns (through cruise) since another mood; capped at 2. */
-  private turnsInARow = 0;
-  private startleClock = 25;
-  /** Shiver (GPU-only): countdown to the next resting agitation wave. */
-  private shiverClock = 8;
-  private dirAlign = 1;
-  private dirCoh = 1;
-  private dirMill = 0;
-  private dirDrive = 1;
-  private dirSpeed = 0.6;
-  /** Separation gain (GPU-only): dips while contracting, pops on release. */
-  private dirSep = 1;
-  /** Herd-drive gain (GPU-only): swells while contracting, 1 otherwise. */
-  private dirHerd = 1;
-  private tgtAlign = 1;
-  private tgtCoh = 1;
-  private tgtMill = 0;
-  private tgtDrive = 1;
-  private tgtSpeed = 0.6;
-  private tgtSep = 1;
-  private tgtHerd = 1;
-
-  // Alarm-triggered collapse (GPU-only, the `collapse` lever): a scare
-  // that subsides pulls the whole school into a bait ball.
-  /** meanFear smoothed over ~0.15 s. */
-  private alarm = 0;
-  /** Running max of alarm, decaying back toward it at 1/s. */
-  private alarmPeak = 0;
-  private alarmCooldown = 0;
-  /** Set right before enterMood(M_CONTRACT) to pick the harder contraction. */
-  private contractFromAlarm = false;
-
   constructor(device: GPUDevice, aspect: number, count: number, initial?: Partial<SwarmParams>) {
+    super(aspect, initial);
     this.device = device;
     this.camera = new SwarmCamera(aspect);
-    this.params = { ...DEFAULT_PARAMS, ...initial };
-
-    // Random initial heading so every load starts differently.
-    const a = initialHeading(aspect, this.params.swim);
-    this.headX = Math.cos(a);
-    this.headY = Math.sin(a);
-
     this.createPipelines();
     this.rebuild(count);
-  }
-
-  getCount(): number {
-    return this.count;
-  }
-
-  get moodName(): string {
-    return MOOD_NAMES[this.mood];
-  }
-
-  get moodNames(): readonly string[] {
-    return MOOD_NAMES;
-  }
-
-  get forcedMood(): string | null {
-    return this.forced === null ? null : MOOD_NAMES[this.forced];
-  }
-
-  /**
-   * Pin the director to one mood so it can be judged in isolation; null
-   * hands control back to the FSM (the current mood runs out its timer).
-   */
-  forceMood(name: string | null): void {
-    const i = name === null ? -1 : MOOD_NAMES.indexOf(name);
-    this.forced = i < 0 ? null : i;
-    if (this.forced !== null) this.enterForced();
-  }
-
-  /** Re-enter the pinned mood; startle goes through startle() so its pocket fires again. */
-  private enterForced(): void {
-    if (this.forced === M_STARTLE) this.startle();
-    else this.enterMood(this.forced!);
   }
 
   /** Latest known centroid (async readback; 1–2 frames stale). */
@@ -372,11 +260,6 @@ export class GpuSwarm implements SwarmSystem {
    */
   schoolRmsRadius(): number {
     return this.rmsRadius;
-  }
-
-  /** RMS radius of a uniform ball filling 0.8 × the tank: R·√(3/5). */
-  private nominalRmsRadius(): number {
-    return this.params.containRadius * 0.8 * Math.sqrt(3 / 5);
   }
 
   // ------------------------------------------------------------------
@@ -547,23 +430,25 @@ export class GpuSwarm implements SwarmSystem {
    */
   rebuild(count: number): void {
     count = Math.max(64, Math.floor(count));
-    if (this.dyn && count <= this.capacity) {
-      this.count = count;
-      this.initParticles();
-      this.parity = 0;
-      this.centroid = { x: 0, y: 0, z: 0 };
-      this.flockN = count;
-      this.rmsRadius = this.nominalRmsRadius();
-      this.meanFear = 0;
-      this.evadeX = this.evadeY = this.evadeZ = 0;
-      this.lureInterest = this.lureTarget = 0;
-      this.lureWaveR = -1;
-      this.sparkLeft = 0;
-      return;
-    }
+    this.count = count;
+    if (!this.dyn || count > this.capacity) this.allocateBuffers(count);
+
+    this.initParticles();
+    this.pending.length = 0;
+    this.turnActive = 0;
+    this.parity = 0;
+    this.centroid = { x: 0, y: 0, z: 0 };
+    this.rmsRadius = this.nominalRmsRadius();
+    this.meanFear = 0;
+    this.evadeX = this.evadeY = this.evadeZ = 0;
+    this.lureInterest = this.lureTarget = this.lurePop = 0;
+    this.lureWaveR = -1;
+    this.sparkLeft = 0;
+  }
+
+  private allocateBuffers(count: number): void {
     this.destroyBuffers();
     this.capacity = count;
-    this.count = count;
     const dev = this.device;
 
     const mkStorage = (bytes: number, label: string, extra: number = 0) =>
@@ -590,7 +475,7 @@ export class GpuSwarm implements SwarmSystem {
       "gridData",
     );
     this.eventsB = mkStorage(this.eventData.byteLength, "events");
-    // [0] centroid+flockN, [1] stats (Σ|vel|, hotGlow, Σ|pos−cen|², 0),
+    // [0] centroid+flockN, [1] stats (Σ|vel|, hotGlow, Σ|pos−cen|², Σfear),
     // then 2×64 partial blocks.
     this.centroidB = mkStorage(16 * (2 + 2 * REDUCE_WGS), "centroid");
     this.lureCountB = mkStorage(16, "lureCount");
@@ -609,17 +494,7 @@ export class GpuSwarm implements SwarmSystem {
       state: "free" as const,
     }));
 
-    this.initParticles();
     this.createBindGroups();
-    this.parity = 0;
-    this.centroid = { x: 0, y: 0, z: 0 };
-    this.flockN = count;
-    this.rmsRadius = this.nominalRmsRadius();
-    this.meanFear = 0;
-    this.evadeX = this.evadeY = this.evadeZ = 0;
-    this.lureInterest = this.lureTarget = 0;
-    this.lureWaveR = -1;
-    this.sparkLeft = 0;
     this.generation++;
   }
 
@@ -905,6 +780,8 @@ export class GpuSwarm implements SwarmSystem {
 
   clearPointer(): void {
     this.pointerActive = false;
+    this.hadPointerFrame = false;
+    this.pointerVel.x = this.pointerVel.y = this.pointerVel.z = 0;
     this.hasPrevNDC = false;
     this.mouseSpeed = 0;
   }
@@ -981,14 +858,7 @@ export class GpuSwarm implements SwarmSystem {
     this.pending.push({ kind: EV_SCATTER });
   }
 
-  startle(at?: Vec3): void {
-    this.pushStartle(at);
-    // While pinned to another mood a startle is just its pocket, so the
-    // forced mood stays isolated.
-    if (this.forced === null || this.forced === M_STARTLE) this.enterMood(M_STARTLE);
-  }
-
-  private pushStartle(at?: Vec3): void {
+  protected startlePocket(at?: Vec3): void {
     if (at) {
       this.pending.push({ kind: EV_STARTLE, center: [at.x, at.y, at.z] });
     } else {
@@ -1010,15 +880,7 @@ export class GpuSwarm implements SwarmSystem {
   }
 
   /** A shiver pocket around a random fish; radius in units of perception. */
-  private spawnShiver(): void {
-    // Arm the alarm: a single pocket rarely lifts the school's mean fear
-    // past the threshold (linear falloff averages 0.25 over the sphere and
-    // contagion halves per hop), so without this the wave would fade
-    // without the re-contraction that is the point of a shiver. The alarm
-    // then tracks the (lower) mean fear, crosses half its peak as the wave
-    // dies, and the existing logic fires the collapse.
-    this.alarm = Math.max(this.alarm, 0.12);
-    this.alarmPeak = Math.max(this.alarmPeak, 0.12);
+  protected spawnShiver(): void {
     this.pending.push({
       kind: EV_SHIVER,
       index: (Math.random() * this.count) | 0,
@@ -1047,284 +909,17 @@ export class GpuSwarm implements SwarmSystem {
     });
   }
 
-  // ------------------------------------------------------------------
-  // Swarm director — verbatim port
-  // ------------------------------------------------------------------
-
-  private enterMood(mood: number): void {
-    const P = this.params;
-    const tempo = Math.max(0.25, P.tempo);
-    const prev = this.mood;
-    this.mood = mood;
-    // Released from a contraction, the school pops outward (separation
-    // 1.25) whatever mood it enters; it eases back to 1 like the others.
-    const popAfterContract = prev === M_CONTRACT && mood !== M_CONTRACT;
-    // The turn wave is NOT cleared on a transition: it outlives the turn
-    // mood (see updateDirector) so the school never snaps onto the heading.
-    // Personal space is the reference's everywhere except the contraction
-    // and the turn that releases it; the herd gain idles outside contract.
-    this.tgtSep = 1;
-    this.tgtHerd = 1;
-
-    switch (mood) {
-      case M_CRUISE:
-        this.moodTimer = (7 + Math.random() * 8) / tempo;
-        this.tgtAlign = 1.1;
-        this.tgtCoh = 1.0;
-        this.tgtMill = 0;
-        this.tgtDrive = 1.0;
-        this.tgtSpeed = 0.5 + Math.random() * 0.35;
-        if (Math.random() < 0.45) this.pickNewHeading(10, 40);
-        break;
-      case M_TURN: {
-        // Long enough for the wave (GPU_TUNING.turnWaveSpeed) to cross the
-        // school: the owner found the old 1.2-2 s turns too short.
-        this.turnsInARow++;
-        // Duration is the wave's crossing time (plus a beat to settle),
-        // not a tempo-scaled constant: at tempo 1.8 the old formula ended
-        // turns at 1.4-2.2 s, before the front had crossed, and the
-        // snap-to-heading at the end read as a second turn starting.
-        this.moodTimer =
-          (2.4 * this.rmsRadius) / GPU_TUNING.turnWaveSpeed + 0.8 + Math.random() * 0.6;
-        this.tgtAlign = 1.6;
-        this.tgtCoh = 0.95;
-        this.tgtMill = 0;
-        // Softer than the old 1.5: the will no longer has to swing the
-        // whole school at once, alignment carries the wave.
-        this.tgtDrive = 1.2;
-        this.tgtSpeed = 0.95;
-        // Released from a contraction, the school pops outward as it darts
-        // onto the new heading.
-        // (the post-contraction pop is applied below for every mood)
-        this.turnOldX = this.headX;
-        this.turnOldY = this.headY;
-        this.turnOldZ = this.headZ;
-        this.pickNewHeading(70, 155);
-        // Keep the index draw in both modes so switching swimming on does
-        // not change the director's random sequence.
-        const idx = (Math.random() * this.count) | 0;
-        this.turnIndex = idx;
-        this.turnRadius = 0;
-        this.turnActive = P.swim ? 0 : 1;
-        this.arc = turnArc(this.turnOldX, this.turnOldY, this.headX, this.headY, 0);
-        const c = this.centroid;
-        this.pending.push(P.swim ? {
-          kind: EV_VANGUARD,
-          center: turnOrigin(c.x, c.y, c.z, this.rmsRadius, this.turnOldX, this.turnOldY, this.arc),
-          radius: this.rmsRadius,
-        } : { kind: EV_VANGUARD, index: idx, needsResolve: true });
-        break;
-      }
-      case M_MILL:
-        this.turnsInARow = 0;
-        this.moodTimer = (6 + Math.random() * 7) / tempo;
-        this.tgtAlign = 1.25;
-        this.tgtCoh = 1.05;
-        this.tgtMill = 1.1;
-        this.tgtDrive = 0.4;
-        this.tgtSpeed = 0.5;
-        break;
-      case M_HOVER:
-        this.turnsInARow = 0;
-        this.moodTimer = (3.5 + Math.random() * 5) / tempo;
-        this.tgtAlign = 0.85;
-        this.tgtCoh = 1.15;
-        this.tgtMill = 0.08;
-        this.tgtDrive = 0.15;
-        this.tgtSpeed = 0.14;
-        break;
-      case M_STARTLE:
-        this.moodTimer = 1.3 + Math.random() * 0.5;
-        this.tgtAlign = 1.9;
-        this.tgtCoh = 1.0;
-        this.tgtMill = 0;
-        this.tgtDrive = 0.9;
-        this.tgtSpeed = 1.0;
-        break;
-      case M_CONTRACT: {
-        // The school draws in on itself: cohesion swells, the shared will
-        // slackens, and a slight swirl keeps the condensing body alive.
-        // Personal space does NOT give: relaxing soft separation was tried
-        // and let the fine collision grid dominate, so the condensed school
-        // crushed into one glowing mass (the owner's "smushed" complaint)
-        // and settled onto the grid lattice. Cohesion alone condenses; the
-        // arrival damping (HANDOFF §4.1) bounds the squeeze.
-        const c = P.collapse;
-        this.tgtAlign = 0.7;
-        this.tgtMill = 0.25;
-        this.tgtDrive = 0.25;
-        this.tgtSep = 1;
-        if (this.contractFromAlarm) {
-          // After a scare the whole school balls up, not just the fish that
-          // fled: shorter, harder, and the herd drive surges.
-          this.contractFromAlarm = false;
-          this.moodTimer = (1.6 + Math.random() * 1.0) / tempo;
-          this.tgtCoh = 1.0 + 1.4 * c;
-          this.tgtSpeed = 0.45;
-          this.tgtHerd = 1 + 2.5 * c;
-        } else {
-          this.moodTimer = (2.2 + Math.random() * 1.8) / tempo;
-          this.tgtCoh = 1.0 + 0.9 * c;
-          this.tgtSpeed = 0.35;
-          this.tgtHerd = 1 + 1.2 * c;
-        }
-        break;
-      }
-    }
-    if (popAfterContract) this.tgtSep = 1.25;
+  protected seedTurnVanguard(leader: number): void {
+    this.pending.push({ kind: EV_VANGUARD, index: leader, needsResolve: true });
   }
 
-  private pickNextMood(): number {
-    // Collapse diverts a share of cruise/mill exits into a contraction
-    // (35% at collapse 1). No draw at 0: the reference FSM, untouched.
-    const c = this.params.collapse;
-    if (
-      c > 0 &&
-      (this.mood === M_CRUISE || this.mood === M_MILL) &&
-      Math.random() < Math.min(0.5, 0.2 * c)
-    ) {
-      return M_CONTRACT;
-    }
-    const r = Math.random();
-    switch (this.mood) {
-      case M_CRUISE:
-        // Turns chain through cruise (turn → cruise → turn). After two in
-        // a row the school does something else first; the owner found
-        // back-to-back turns disruptive.
-        if (this.turnsInARow >= 2) {
-          this.turnsInARow = 0;
-          return r < 0.5 ? M_MILL : M_HOVER;
-        }
-        return r < 0.5 ? M_TURN : r < 0.72 ? M_MILL : M_HOVER;
-      case M_TURN:
-        return M_CRUISE;
-      case M_MILL:
-        return r < 0.55 ? M_TURN : r < 0.75 ? M_HOVER : M_CRUISE;
-      case M_HOVER:
-        return r < 0.55 ? M_CRUISE : M_TURN;
-      case M_CONTRACT:
-        // Release into cruise, not a turn: contract → turn → cruise → turn
-        // chained into near-continuous turning. The pop happens on any
-        // mood entered after a contraction (see enterMood).
-        return M_CRUISE;
-      default:
-        return M_CRUISE;
-    }
-  }
-
-  private pickNewHeading(minDeg: number, maxDeg: number): void {
-    const ang =
-      (((minDeg + Math.random() * (maxDeg - minDeg)) * Math.PI) / 180) *
-      (Math.random() < 0.5 ? -1 : 1);
-    const c = Math.cos(ang);
-    const s = Math.sin(ang);
-    const hx = this.headX * c - this.headY * s;
-    const hy = this.headX * s + this.headY * c;
-    // Pitch is scaled by roamDepth: the owner found the school wandering
-    // too far toward/away from the camera, and the slider now owns that.
-    const zd = Math.max(0, Math.min(1, this.params.roamDepth ?? 1));
-    let hz = this.headZ + (Math.random() - 0.5) * 0.4 * zd;
-    hz = Math.max(-0.3 * zd, Math.min(0.3 * zd, hz));
-    const l = Math.sqrt(hx * hx + hy * hy + hz * hz) || 1;
-    this.headX = hx / l;
-    this.headY = hy / l;
-    this.headZ = hz / l;
-  }
-
-  private updateDirector(dt: number, homeX: number, homeY: number): void {
-    const P = this.params;
-
-    // Spontaneous false alarms.
-    this.startleClock -= dt;
-    if (this.startleClock <= 0) {
-      this.startleClock =
-        (14 + Math.random() * 26) / Math.max(0.05, P.startle);
-      if (P.startle > 0.02 && this.mood !== M_STARTLE) this.startle();
-    }
-
-    // Resting shivers: per-particle fear and a dart, never a mood change,
-    // so the director keeps its course and nothing lights up.
-    const shiver = P.shiver ?? 0;
-    if (shiver > 0.02) {
-      this.shiverClock -= dt;
-      if (this.shiverClock <= 0) {
-        this.shiverClock = (6 + Math.random() * 6) / Math.max(0.05, shiver);
-        this.spawnShiver();
-      }
-    }
-
-    // The front keeps growing after the turn mood ends (no snap: fish the
-    // wave has not reached keep the old heading) until it has crossed the
-    // school; a new turn re-arms it from zero.
-    if (this.turnActive > 0) {
-      this.turnRadius += GPU_TUNING.turnWaveSpeed * dt;
-      if (this.turnRadius > 3.0 * this.rmsRadius + 2) this.turnActive = 0;
-    }
-    this.moodTimer -= dt;
-    if (this.moodTimer <= 0) {
-      // Pinned: re-enter so turn keeps turning and contract keeps contracting.
-      if (this.forced !== null) this.enterForced();
-      else this.enterMood(this.mood === M_STARTLE ? M_CRUISE : this.pickNextMood());
-    }
-
-    // Alarm collapse: once a real scare subsides (alarm under half its
-    // recent peak), the school collapses in on itself. Unreachable at
-    // collapse 0, so the reference FSM stays untouched.
-    this.alarm += (this.meanFear - this.alarm) * (1 - Math.exp(-dt / 0.15));
-    this.alarmPeak += (this.alarm - this.alarmPeak) * (1 - Math.exp(-dt));
-    if (this.alarm > this.alarmPeak) this.alarmPeak = this.alarm;
-    this.alarmCooldown -= dt;
-    if (
-      P.collapse > 0 &&
-      this.forced === null &&
-      this.alarmPeak > 0.08 &&
-      this.alarm < 0.5 * this.alarmPeak &&
-      this.mood !== M_CONTRACT &&
-      this.mood !== M_STARTLE &&
-      this.alarmCooldown <= 0
-    ) {
-      // A running turn finishes first (a contraction cutting a turn short
-      // read as "a new turn starting before the last one ended"); the
-      // collapse is queued and fires when the turn's timer runs out.
-      this.alarmPending = true;
-      this.alarmPeak = this.alarm;
-      this.alarmCooldown = 4;
-    }
-    if (this.alarmPending && this.mood !== M_TURN && this.mood !== M_CONTRACT && this.mood !== M_STARTLE) {
-      this.alarmPending = false;
-      this.contractFromAlarm = true;
-      this.enterMood(M_CONTRACT);
-    }
-
-    // Bend the heading toward home when the school strays.
-    const hx = homeX - this.centroid.x;
-    const hy = homeY - this.centroid.y;
-    const hd = Math.sqrt(hx * hx + hy * hy);
-    const R = P.containRadius;
-    if (hd > R * 0.4) {
-      const k = Math.min(1, ((hd - R * 0.4) / R) * dt * 2.8);
-      const nx = this.headX + (hx / hd - this.headX) * k;
-      const ny = this.headY + (hy / hd - this.headY) * k;
-      const nz = this.headZ * (1 - k * 0.5);
-      const l = Math.sqrt(nx * nx + ny * ny + nz * nz) || 1;
-      this.headX = nx / l;
-      this.headY = ny / l;
-      this.headZ = nz / l;
-    }
-
-    // Ease the live multipliers toward the mood's targets.
-    const k = 1 - Math.exp(-dt * 1.6);
-    this.dirAlign += (this.tgtAlign - this.dirAlign) * k;
-    this.dirCoh += (this.tgtCoh - this.dirCoh) * k;
-    this.dirMill += (this.tgtMill - this.dirMill) * k;
-    this.dirDrive += (this.tgtDrive - this.dirDrive) * k;
-    this.dirSpeed += (this.tgtSpeed - this.dirSpeed) * k;
-    this.dirSep += (this.tgtSep - this.dirSep) * k;
-    // Snap home so an idle lever leaves the kernel's separation at exactly
-    // the user's weight (the ease alone only approaches 1 asymptotically).
-    if (Math.abs(this.tgtSep - this.dirSep) < 1e-4) this.dirSep = this.tgtSep;
-    this.dirHerd += (this.tgtHerd - this.dirHerd) * k;
-    if (Math.abs(this.tgtHerd - this.dirHerd) < 1e-4) this.dirHerd = this.tgtHerd;
+  protected seedBankingTurn(): void {
+    const c = this.centroid;
+    this.pending.push({
+      kind: EV_VANGUARD,
+      center: turnOrigin(c.x, c.y, c.z, this.rmsRadius, this.turnOldX, this.turnOldY, this.arc),
+      radius: this.rmsRadius,
+    });
   }
 
   // ------------------------------------------------------------------
@@ -1473,23 +1068,7 @@ export class GpuSwarm implements SwarmSystem {
     const roamY = targetY + this.evadeY;
     const roamZ = targetZ + this.evadeZ;
 
-    // The school's mind: moods, heading, false alarms.
-    this.updateDirector(dt, targetX, targetY);
-
-    // Bend the heading away from the predator, like the home bend.
-    if (evW > 0) {
-      const xl = Math.hypot(evNX, evNY);
-      if (xl > 1e-6) {
-        const k = Math.min(1, evW * dt * 4);
-        const nx = this.headX + (evNX / xl - this.headX) * k;
-        const ny = this.headY + (evNY / xl - this.headY) * k;
-        const nz = this.headZ * (1 - k * 0.5);
-        const l = Math.sqrt(nx * nx + ny * ny + nz * nz) || 1;
-        this.headX = nx / l;
-        this.headY = ny / l;
-        this.headZ = nz / l;
-      }
-    }
+    this.updateDirector(dt, targetX - cen.x, targetY - cen.y, evW, evNX, evNY);
 
     // Spontaneous flashes: swarm-wide rate, NOT per-particle (HANDOFF §4.8).
     let spontAcc = P.spontaneous * dt;
@@ -1624,8 +1203,9 @@ export class GpuSwarm implements SwarmSystem {
     U[92] = this.lureNear;
     U[93] = this.lureStill ? 1 : 0;
     U[94] = P.swim ? 1 : 0;
-    this.arc = turnArc(this.turnOldX, this.turnOldY, this.headX, this.headY, this.arc);
     U[95] = this.arc;
+    U[96] = this.sparkLeft > 0 ? stepChance(GPU_TUNING.sparkP, dt) : 0;
+    U[97] = this.lureWaveR >= 0 ? stepChance(GPU_TUNING.lureP, dt) : 0;
 
     // ---- Pack events ----
     const batch = this.pending.splice(0, MAX_EVENTS);
@@ -1702,7 +1282,6 @@ export class GpuSwarm implements SwarmSystem {
         .then(() => {
           const v = new Float32Array(st.buf.getMappedRange());
           this.centroid = { x: v[0], y: v[1], z: v[2] };
-          this.flockN = v[3];
           this.meanSpeed = v[4] / Math.max(1, this.count);
           this.hotGlowCount = v[5];
           // [1].z = Σ|pos − cen|² over flock fish (see WGSL_REDUCE).
