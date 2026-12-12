@@ -30,6 +30,7 @@ import {
   WGSL_RESOLVE,
   WGSL_SCAN,
   WGSL_SIM,
+  WGSL_UTIL,
 } from "./wgsl-sim";
 import { profileStages, type ProfileOptions, type StageReport } from "./profile";
 import { GpuRenderer } from "./renderer";
@@ -106,25 +107,31 @@ export class GpuSwarm extends SchoolDirector implements SwarmSystem {
   private capacity = 0;
 
   // --- GPU resources (rebuilt with the particle count) ---
-  private dyn: [GPUBuffer, GPUBuffer] | null = null;
-  private selfB!: GPUBuffer;
-  private statB!: GPUBuffer;
+  // Ping-pong spatially-sorted particle state: hot (64B: render + grid + flags)
+  // and cold (48B: pulse + gait/timers + traits).
+  private hot: [GPUBuffer, GPUBuffer] | null = null;
+  private cold!: [GPUBuffer, GPUBuffer];
+  /** Color+size table indexed by origId (for instant recoloring of sorted state). */
+  private colorsB!: GPUBuffer;
+  /** Small uniform buffer for rare utility passes (recolor / resize partition). */
+  private utilUB!: GPUBuffer;
   /** Counts + scatter cursors for both grids (atomic u32, const offsets). */
   private gridAtomics!: GPUBuffer;
-  /** Cell starts + sorted entries for both grids (u32; layout in wgsl-sim). */
+  /** Cell starts + sorted coarse IDs (u32; layout in wgsl-sim). */
   private gridData!: GPUBuffer;
+  /** Spatially-sorted finePos + coarsePe + coarseVf (3 × capacity × vec4f). */
+  private gridPos!: GPUBuffer;
   /** Per-block sums for the grid scans (coarse blocks, then fine). */
   private scanBlocksB!: GPUBuffer;
   private eventsB!: GPUBuffer;
   private uniformsB!: GPUBuffer;
   private centroidB!: GPUBuffer;
-  /** Fish recruited by the current lure click (atomic u32, reset per click). */
+  /** Lure counters [0..3] + turn leader slot per parity [4..5] (32 bytes). */
   private lureCountB!: GPUBuffer;
-  private parity = 0; // dyn[parity] is the read side this frame
+  private parity = 0; // hot[parity]/cold[parity] is the read side this frame
 
   private scanLayout!: GPUBindGroupLayout;
   private pipelines!: {
-    clear: GPUComputePipeline;
     count: GPUComputePipeline;
     scanReduce: GPUComputePipeline;
     scanBlocks: GPUComputePipeline;
@@ -134,9 +141,10 @@ export class GpuSwarm extends SchoolDirector implements SwarmSystem {
     sim: GPUComputePipeline;
     reduce1: GPUComputePipeline;
     reduce2: GPUComputePipeline;
+    recolor: GPUComputePipeline;
+    partition: GPUComputePipeline;
   };
   private groups!: {
-    clear: GPUBindGroup;
     count: [GPUBindGroup, GPUBindGroup];
     scan: GPUBindGroup;
     scatter: [GPUBindGroup, GPUBindGroup];
@@ -144,10 +152,15 @@ export class GpuSwarm extends SchoolDirector implements SwarmSystem {
     sim: [GPUBindGroup, GPUBindGroup];
     reduce: [GPUBindGroup, GPUBindGroup];
     reduce2: GPUBindGroup;
+    recolor: [GPUBindGroup, GPUBindGroup];
+    partition: [GPUBindGroup, GPUBindGroup];
   };
 
-  // Host mirrors for statics so palette switches don't regenerate sizes.
+  // Host mirrors for statics (indexed by origId) so recolors and resize revivals
+  // preserve every fish's original size and personality.
   private staticsHost!: Float32Array;
+  private colorsHost!: Float32Array;
+  private utilU = new Uint32Array(4);
   /** Accent override ("#rrggbb"); null = the palette's own accent. */
   private _accent: string | null = null;
   /** Base override ("#rrggbb"); null = the palette's own gradient stops. */
@@ -409,7 +422,6 @@ export class GpuSwarm extends SchoolDirector implements SwarmSystem {
 
     const gridModCode = WGSL_GRID;
     this.pipelines = {
-      clear: mk(gridModCode, "clearGrid", "clearGrid"),
       count: mk(gridModCode, "countGrid", "countGrid"),
       scanReduce: mk(WGSL_SCAN, "scanReduce", "scanReduce", scanPipelineLayout),
       scanBlocks: mk(WGSL_SCAN, "scanBlocks", "scanBlocks", scanPipelineLayout),
@@ -419,6 +431,8 @@ export class GpuSwarm extends SchoolDirector implements SwarmSystem {
       sim: mk(WGSL_SIM, "simStep", "simStep"),
       reduce1: mk(WGSL_REDUCE, "reducePass1", "reducePass1"),
       reduce2: mk(WGSL_REDUCE, "reducePass2", "reducePass2"),
+      recolor: mk(WGSL_UTIL, "recolorState", "recolorState"),
+      partition: mk(WGSL_UTIL, "partitionState", "partitionState"),
     };
   }
 
@@ -431,7 +445,7 @@ export class GpuSwarm extends SchoolDirector implements SwarmSystem {
   rebuild(count: number): void {
     count = Math.max(64, Math.floor(count));
     this.count = count;
-    if (!this.dyn || count > this.capacity) this.allocateBuffers(count);
+    if (!this.hot || count > this.capacity) this.allocateBuffers(count);
 
     this.initParticles();
     this.pending.length = 0;
@@ -458,27 +472,41 @@ export class GpuSwarm extends SchoolDirector implements SwarmSystem {
         usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST | GPUBufferUsage.COPY_SRC | extra,
       });
 
-    this.dyn = [
-      mkStorage(this.capacity * 48, "dynA"),
-      mkStorage(this.capacity * 48, "dynB"),
+    this.hot = [
+      mkStorage(this.capacity * 64, "hotA"),
+      mkStorage(this.capacity * 64, "hotB"),
     ];
-    this.selfB = mkStorage(this.capacity * 32, "self");
-    this.statB = mkStorage(this.capacity * 32, "stat");
+    this.cold = [
+      mkStorage(this.capacity * 48, "coldA"),
+      mkStorage(this.capacity * 48, "coldB"),
+    ];
+    this.colorsB = mkStorage(this.capacity * 16, "colors");
+    this.utilUB = dev.createBuffer({
+      label: "utilU",
+      size: 16,
+      usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST,
+    });
     this.gridAtomics = mkStorage(2 * (CELLS + FINE_CELLS) * 4, "gridAtomics");
     this.scanBlocksB = mkStorage(
       (SCAN_BLOCKS_COARSE + SCAN_BLOCKS_FINE) * 4,
       "scanBlocks",
     );
-    // fine starts + coarse starts + coarse entries + fine entries.
+    // fine starts + coarse starts + coarse IDs (fine IDs live in gridPos.w).
     this.gridData = mkStorage(
-      (FINE_CELLS + 1 + CELLS + 1 + 2 * this.capacity) * 4,
+      (FINE_CELLS + 1 + CELLS + 1 + this.capacity) * 4,
       "gridData",
     );
-    this.eventsB = mkStorage(this.eventData.byteLength, "events");
+    // Spatially-sorted finePos + coarsePe + coarseVf (3 × capacity vec4fs).
+    this.gridPos = mkStorage(this.capacity * 3 * 16, "gridPos");
+    this.eventsB = mkStorage(
+      this.eventData.byteLength,
+      "events",
+      GPUBufferUsage.UNIFORM,
+    );
     // [0] centroid+flockN, [1] stats (Σ|vel|, hotGlow, Σ|pos−cen|², Σfear),
     // then 2×64 partial blocks.
     this.centroidB = mkStorage(16 * (2 + 2 * REDUCE_WGS), "centroid");
-    this.lureCountB = mkStorage(16, "lureCount");
+    this.lureCountB = mkStorage(32, "lureCount");
     this.uniformsB = dev.createBuffer({
       label: "uniforms",
       size: this.uniforms.byteLength,
@@ -498,23 +526,40 @@ export class GpuSwarm extends SchoolDirector implements SwarmSystem {
     this.generation++;
   }
 
-  /**
-   * Change the particle count *without* resetting the school — the living
-   * swarm keeps swimming. Shrinking simply deactivates the tail; growing
-   * revives dormant slots in a soft sphere around the current centroid so
-   * newcomers surface inside the school instead of teleporting the world.
-   * The density-compensated brightness keeps the perceived mass steady, so
-   * the frame-time governor can breathe the count up and down invisibly.
-   * Falls back to a full respawn only when outgrowing the allocation.
-   */
   resize(count: number): void {
     count = Math.max(64, Math.floor(count));
-    if (!this.dyn || count > this.capacity) {
+    if (!this.hot || count > this.capacity) {
       this.rebuild(count);
       return;
     }
-    if (count > this.count) this.reviveRange(this.count, count);
+    if (count > this.count) {
+      this.reviveRange(this.count, count);
+    } else if (count < this.count) {
+      this.shrinkTo(count);
+    }
     this.count = count;
+  }
+
+  /** Compact fish with origId < newCount into [0, newCount) so shrinking
+   * removes a spatially uniform subset rather than a spatial slice. */
+  private shrinkTo(newCount: number): void {
+    const oldCount = this.count;
+    const pr = this.parity as 0 | 1;
+    this.utilU[0] = this.capacity;
+    this.utilU[1] = oldCount;
+    this.utilU[2] = newCount;
+    this.utilU[3] = 0;
+    const q = this.device.queue;
+    q.writeBuffer(this.utilUB, 0, this.utilU);
+    q.writeBuffer(this.gridAtomics, 0, LURE_POP_ZERO);
+    const enc = this.device.createCommandEncoder({ label: "shrink-partition" });
+    const pass = enc.beginComputePass({ label: "partition" });
+    pass.setPipeline(this.pipelines.partition);
+    pass.setBindGroup(0, this.groups.partition[pr]);
+    pass.dispatchWorkgroups(Math.ceil(oldCount / 256));
+    pass.end();
+    q.submit([enc.finish()]);
+    this.parity = 1 - this.parity;
   }
 
   /** Wake dormant slots [from, to) near the school's current center. */
@@ -522,47 +567,56 @@ export class GpuSwarm extends SchoolDirector implements SwarmSystem {
     const n = to - from;
     const cen = this.centroid;
     const R = this.params.containRadius;
-    const dyn = new Float32Array(n * 12);
-    const selfD = new Float32Array(n * 8);
+    const hotBuf = new ArrayBuffer(n * 64);
+    const hotF = new Float32Array(hotBuf);
+    const hotU = new Uint32Array(hotBuf);
+    const coldF = new Float32Array(n * 12);
     for (let i = 0; i < n; i++) {
+      const origId = from + i;
       const r = R * 0.7 * Math.cbrt(Math.random());
       const theta = Math.random() * Math.PI * 2;
       const cosPhi = Math.random() * 2 - 1;
       const sinPhi = Math.sqrt(1 - cosPhi * cosPhi);
-      const d = i * 12;
-      dyn[d] = cen.x + r * sinPhi * Math.cos(theta);
-      dyn[d + 1] = cen.y + r * sinPhi * Math.sin(theta);
-      dyn[d + 2] = cen.z + r * cosPhi;
-      dyn[d + 4] = (Math.random() - 0.5) * 0.6;
-      dyn[d + 5] = (Math.random() - 0.5) * 0.6;
-      dyn[d + 6] = (Math.random() - 0.5) * 0.6;
-      // energy/fear/pulse zero.
-      selfD[i * 8 + 2] = Math.random() * 1.5; // gaitClock; rest zero = FLOCK
+      const h = i * 16;
+      hotF[h] = cen.x + r * sinPhi * Math.cos(theta);
+      hotF[h + 1] = cen.y + r * sinPhi * Math.sin(theta);
+      hotF[h + 2] = cen.z + r * cosPhi;
+      hotF[h + 4] = (Math.random() - 0.5) * 0.6;
+      hotF[h + 5] = (Math.random() - 0.5) * 0.6;
+      hotF[h + 6] = (Math.random() - 0.5) * 0.6;
+      const st = origId * 8;
+      hotF[h + 8] = this.staticsHost[st];
+      hotF[h + 9] = this.staticsHost[st + 1];
+      hotF[h + 10] = this.staticsHost[st + 2];
+      hotF[h + 11] = this.staticsHost[st + 3];
+      hotF[h + 12] = 0; // glow
+      hotF[h + 13] = this.staticsHost[st + 6]; // seed
+      hotU[h + 14] = 0; // FLOCK, not fired, nLocal = 0
+      hotU[h + 15] = origId;
+
+      const c = i * 12;
+      coldF[c + 5] = Math.random() * 1.5; // gaitClock
+      coldF[c + 7] = this.staticsHost[st + 4]; // speedFactor
+      coldF[c + 11] = this.staticsHost[st + 5]; // social
     }
     const q = this.device.queue;
-    q.writeBuffer(this.dyn![0], from * 48, dyn);
-    q.writeBuffer(this.dyn![1], from * 48, dyn);
-    q.writeBuffer(this.selfB, from * 32, selfD);
-    // Statics (color/size/personality) were initialized for the full
-    // capacity and stay valid across sleep/wake cycles.
+    q.writeBuffer(this.hot![0], from * 64, hotBuf);
+    q.writeBuffer(this.hot![1], from * 64, hotBuf);
+    q.writeBuffer(this.cold[0], from * 48, coldF);
+    q.writeBuffer(this.cold[1], from * 48, coldF);
   }
 
-  /**
-   * Port of the reference's spawn: soft sphere + a few shell whiskers.
-   * Fills the full allocated capacity so resize() can activate dormant
-   * particles later without touching statics.
-   */
   private initParticles(): void {
     const n = this.capacity;
     const R = this.params.containRadius;
-    const dyn = new Float32Array(n * 12);
-    const selfD = new Float32Array(n * 8);
+    const hotBuf = new ArrayBuffer(n * 64);
+    const hotF = new Float32Array(hotBuf);
+    const hotU = new Uint32Array(hotBuf);
+    const coldF = new Float32Array(n * 12);
     this.staticsHost = new Float32Array(n * 8);
+    this.colorsHost = new Float32Array(n * 4);
 
     for (let i = 0; i < n; i++) {
-      // A 1% fringe of strays, not v3's 15% halo out to 1.4R: the halo
-      // read as "a sphere inside a sparser sphere" on every reload and the
-      // first seconds were always the same collapse (owner's note).
       const shell = Math.random() < 0.01;
       const r = shell
         ? R * (0.85 + Math.random() * 0.2)
@@ -571,51 +625,60 @@ export class GpuSwarm extends SchoolDirector implements SwarmSystem {
       const cosPhi = Math.random() * 2 - 1;
       const sinPhi = Math.sqrt(1 - cosPhi * cosPhi);
 
-      const d = i * 12;
-      dyn[d] = r * sinPhi * Math.cos(theta);
-      dyn[d + 1] = r * sinPhi * Math.sin(theta);
-      dyn[d + 2] = r * cosPhi;
-      dyn[d + 3] = 0; // energy
-      dyn[d + 4] = (Math.random() - 0.5) * 0.6;
-      dyn[d + 5] = (Math.random() - 0.5) * 0.6;
-      dyn[d + 6] = (Math.random() - 0.5) * 0.6;
-      dyn[d + 7] = 0; // fear
-      // pulse xyz + sign stay 0.
+      const h = i * 16;
+      hotF[h] = r * sinPhi * Math.cos(theta);
+      hotF[h + 1] = r * sinPhi * Math.sin(theta);
+      hotF[h + 2] = r * cosPhi;
+      hotF[h + 3] = 0; // energy
+      hotF[h + 4] = (Math.random() - 0.5) * 0.6;
+      hotF[h + 5] = (Math.random() - 0.5) * 0.6;
+      hotF[h + 6] = (Math.random() - 0.5) * 0.6;
+      hotF[h + 7] = 0; // fear
 
-      const s = i * 8;
-      selfD[s] = 0; // glow
-      selfD[s + 1] = 0; // refract
-      selfD[s + 2] = Math.random() * 1.5; // gaitClock
-      selfD[s + 3] = 0; // modeTimer
-      // wanderDir 0, flags 0 (FLOCK, not fired)
+      const size = 0.5 + Math.pow(Math.random(), 1.6) * 0.9;
+      const speedFactor = 0.82 + Math.random() * 0.36;
+      const social = 0.7 + Math.random() * 0.6;
+      const seed = Math.random();
 
       const st = i * 8;
-      // colors filled by regenerateColors()
-      this.staticsHost[st + 3] = 0.5 + Math.pow(Math.random(), 1.6) * 0.9; // size
-      this.staticsHost[st + 4] = 0.82 + Math.random() * 0.36; // speedFactor
-      this.staticsHost[st + 5] = 0.7 + Math.random() * 0.6; // social
-      this.staticsHost[st + 6] = Math.random(); // seed
+      this.staticsHost[st + 3] = size;
+      this.staticsHost[st + 4] = speedFactor;
+      this.staticsHost[st + 5] = social;
+      this.staticsHost[st + 6] = seed;
+
+      hotF[h + 12] = 0; // glow
+      hotF[h + 13] = seed;
+      hotU[h + 14] = 0; // flagsCrowd: FLOCK, not fired, nLocal = 0
+      hotU[h + 15] = i; // origId
+
+      const c = i * 12;
+      coldF[c + 5] = Math.random() * 1.5; // gaitClock
+      coldF[c + 7] = speedFactor;
+      coldF[c + 11] = social;
     }
     if (this.params.swim) {
-      startSwimming(dyn, dyn, 12, 4, this.params, this.headX, this.headY);
+      startSwimming(hotF, hotF, 16, 4, this.params, this.headX, this.headY);
     }
     this.colorSeed = (Math.random() * 2 ** 32) >>> 0;
     this.regenerateColors();
+    for (let i = 0; i < n; i++) {
+      const h = i * 16;
+      const col = i * 4;
+      hotF[h + 8] = this.colorsHost[col];
+      hotF[h + 9] = this.colorsHost[col + 1];
+      hotF[h + 10] = this.colorsHost[col + 2];
+      hotF[h + 11] = this.colorsHost[col + 3];
+    }
 
     const q = this.device.queue;
-    q.writeBuffer(this.dyn![0], 0, dyn);
-    q.writeBuffer(this.dyn![1], 0, dyn); // both sides start identical
-    q.writeBuffer(this.selfB, 0, selfD);
-    q.writeBuffer(this.statB, 0, this.staticsHost);
+    q.writeBuffer(this.hot![0], 0, hotBuf);
+    q.writeBuffer(this.hot![1], 0, hotBuf);
+    q.writeBuffer(this.cold[0], 0, coldF);
+    q.writeBuffer(this.cold[1], 0, coldF);
+    q.writeBuffer(this.colorsB, 0, this.colorsHost);
     q.writeBuffer(this.centroidB, 0, new Float32Array(4 * (2 + 2 * REDUCE_WGS)));
   }
 
-  /**
-   * Port of applyPaletteColors: writes rgb lanes of the statics mirror.
-   * Every fish takes the same five draws from the spawn's seed whichever
-   * branch it lands in, so dragging the share flips only the fish crossing
-   * it and a new accent recolors only accent fish, not the whole school.
-   */
   private regenerateColors(): void {
     const palette: Palette = PALETTES[this.paletteName];
     const stops = this._base ? baseStops(this._base) : palette.stops.map(hexToRgb);
@@ -639,23 +702,42 @@ export class GpuSwarm extends SchoolDirector implements SwarmSystem {
         ];
       }
       const st = i * 8;
-      this.staticsHost[st] = Math.min(1, rgb[0] * (0.9 + rand() * 0.2));
-      this.staticsHost[st + 1] = Math.min(1, rgb[1] * (0.9 + rand() * 0.2));
-      this.staticsHost[st + 2] = Math.min(1, rgb[2] * (0.9 + rand() * 0.2));
+      const r = Math.min(1, rgb[0] * (0.9 + rand() * 0.2));
+      const g = Math.min(1, rgb[1] * (0.9 + rand() * 0.2));
+      const b = Math.min(1, rgb[2] * (0.9 + rand() * 0.2));
+      this.staticsHost[st] = r;
+      this.staticsHost[st + 1] = g;
+      this.staticsHost[st + 2] = b;
+      const col = i * 4;
+      this.colorsHost[col] = r;
+      this.colorsHost[col + 1] = g;
+      this.colorsHost[col + 2] = b;
+      this.colorsHost[col + 3] = this.staticsHost[st + 3];
     }
   }
 
   /** Regenerate and upload colors (no-op before the first spawn). */
   private recolor(): void {
-    if (!this.staticsHost) return;
+    if (!this.staticsHost || !this.hot) return;
     this.regenerateColors();
-    this.device.queue.writeBuffer(this.statB, 0, this.staticsHost);
+    const q = this.device.queue;
+    q.writeBuffer(this.colorsB, 0, this.colorsHost);
+    this.utilU[0] = this.count;
+    q.writeBuffer(this.utilUB, 0, this.utilU);
+    const enc = this.device.createCommandEncoder({ label: "recolor" });
+    const pass = enc.beginComputePass({ label: "recolor" });
+    pass.setPipeline(this.pipelines.recolor);
+    pass.setBindGroup(0, this.groups.recolor[this.parity as 0 | 1]);
+    pass.dispatchWorkgroups(Math.ceil(this.count / 256));
+    pass.end();
+    q.submit([enc.finish()]);
   }
 
   private createBindGroups(): void {
     const dev = this.device;
     const p = this.pipelines;
-    const dyn = this.dyn!;
+    const hot = this.hot!;
+    const cold = this.cold;
     const bg = (
       pipeline: GPUComputePipeline,
       entries: (GPUBuffer | null)[],
@@ -669,17 +751,21 @@ export class GpuSwarm extends SchoolDirector implements SwarmSystem {
 
     const both = (
       pipeline: GPUComputePipeline,
-      make: (dynIn: GPUBuffer, dynOut: GPUBuffer) => (GPUBuffer | null)[],
+      make: (
+        hotIn: GPUBuffer,
+        hotOut: GPUBuffer,
+        coldIn: GPUBuffer,
+        coldOut: GPUBuffer,
+      ) => (GPUBuffer | null)[],
     ): [GPUBindGroup, GPUBindGroup] => [
-      bg(pipeline, make(dyn[0], dyn[1])),
-      bg(pipeline, make(dyn[1], dyn[0])),
+      bg(pipeline, make(hot[0], hot[1], cold[0], cold[1])),
+      bg(pipeline, make(hot[1], hot[0], cold[1], cold[0])),
     ];
 
     this.groups = {
-      clear: bg(p.clear, [null, null, this.gridAtomics]),
-      count: both(p.count, (dynIn) => [
+      count: both(p.count, (hotIn) => [
         this.uniformsB,
-        dynIn,
+        hotIn,
         this.gridAtomics,
       ]),
       scan: dev.createBindGroup({
@@ -688,48 +774,64 @@ export class GpuSwarm extends SchoolDirector implements SwarmSystem {
           (buffer, binding) => ({ binding, resource: { buffer } }),
         ),
       }),
-      scatter: both(p.scatter, (dynIn) => [
+      scatter: both(p.scatter, (hotIn) => [
         this.uniformsB,
-        dynIn,
+        hotIn,
         this.gridAtomics,
         this.gridData,
+        this.gridPos,
       ]),
-      resolve: both(p.resolve, (dynIn) => [
+      resolve: both(p.resolve, (hotIn) => [
         this.uniformsB,
-        dynIn,
+        hotIn,
         this.eventsB,
         this.centroidB,
       ]),
-      sim: both(p.sim, (dynIn, dynOut) => [
+      sim: both(p.sim, (hotIn, hotOut, coldIn, coldOut) => [
         this.uniformsB,
-        dynIn,
-        dynOut,
-        this.selfB,
-        this.statB,
+        hotIn,
+        hotOut,
+        coldIn,
+        coldOut,
         this.gridData,
         this.eventsB,
         this.centroidB,
         this.lureCountB,
+        this.gridPos,
       ]),
-      reduce: both(p.reduce1, (_dynIn, dynOut) => [
+      reduce: both(p.reduce1, (_hotIn, hotOut) => [
         this.uniformsB,
-        dynOut,
-        this.selfB,
+        hotOut,
         this.centroidB,
       ]),
-      // reducePass2 only touches `centroid`, declared at binding 3.
-      reduce2: bg(p.reduce2, [null, null, null, this.centroidB]),
+      // reducePass2 only touches `centroid`, declared at binding 2.
+      reduce2: bg(p.reduce2, [null, null, this.centroidB]),
+      recolor: both(p.recolor, (hotIn) => [
+        hotIn,
+        this.colorsB,
+        this.utilUB,
+      ]),
+      partition: both(p.partition, (hotIn, hotOut, coldIn, coldOut) => [
+        hotIn,
+        hotOut,
+        coldIn,
+        coldOut,
+        this.gridAtomics,
+        this.utilUB,
+      ]),
     };
   }
 
   private destroyBuffers(): void {
-    if (!this.dyn) return;
+    if (!this.hot) return;
     for (const b of [
-      ...this.dyn,
-      this.selfB,
-      this.statB,
+      ...this.hot,
+      ...this.cold,
+      this.colorsB,
+      this.utilUB,
       this.gridAtomics,
       this.gridData,
+      this.gridPos,
       this.scanBlocksB,
       this.eventsB,
       this.uniformsB,
@@ -739,7 +841,7 @@ export class GpuSwarm extends SchoolDirector implements SwarmSystem {
     ]) {
       b?.destroy();
     }
-    this.dyn = null;
+    this.hot = null;
     this.staging = [];
   }
 
@@ -910,6 +1012,9 @@ export class GpuSwarm extends SchoolDirector implements SwarmSystem {
   }
 
   protected seedTurnVanguard(leader: number): void {
+    if (this.lureCountB) {
+      this.device.queue.writeBuffer(this.lureCountB, 16, new Uint32Array([leader, leader]));
+    }
     this.pending.push({ kind: EV_VANGUARD, index: leader, needsResolve: true });
   }
 
@@ -927,13 +1032,32 @@ export class GpuSwarm extends SchoolDirector implements SwarmSystem {
   // ------------------------------------------------------------------
 
   update(deltaTime: number): void {
-    if (!this.dyn) return;
+    if (!this.hot) return;
+    const enc = this.device.createCommandEncoder({ label: "sim-frame" });
+    const postSubmit = this.encodeUpdate(deltaTime, enc);
+    if (!postSubmit && !this.encodedThisCall) return;
+    this.device.queue.submit([enc.finish()]);
+    postSubmit?.();
+  }
+
+  private encodedThisCall = false;
+
+  /**
+   * Encode one sim step into `enc`. Returns a callback to run after
+   * `queue.submit()` (kicks off async centroid readback), or null if no
+   * readback was scheduled this frame. Sets `encodedThisCall` so standalone
+   * `update()` skips empty submits when dt <= 0.
+   */
+  encodeUpdate(deltaTime: number, enc: GPUCommandEncoder): (() => void) | null {
+    this.encodedThisCall = false;
+    if (!this.hot) return null;
     const P = this.params;
     // The panel writes params directly, so the share is polled. Ahead of
     // the dt check so a paused school still recolors.
     if (P.accentShare !== this.lastAccentShare) this.recolor();
     const dt = Math.min(deltaTime, 0.05) * P.timeScale;
-    if (dt <= 0) return;
+    if (dt <= 0) return null;
+    this.encodedThisCall = true;
     this.time += dt;
     this.frame++;
 
@@ -1125,8 +1249,8 @@ export class GpuSwarm extends SchoolDirector implements SwarmSystem {
     U[16] = roamX;
     U[17] = roamY;
     U[18] = roamZ;
-    // Fine-entries offset inside gridData (capacity-dependent; exact in f32).
-    U[19] = FINE_CELLS + 1 + CELLS + 1 + this.capacity;
+    // Allocated capacity (vec4f stride between finePos, coarsePe, coarseVf in gridPos).
+    U[19] = this.capacity;
     U[20] = px;
     U[21] = py;
     U[22] = pz;
@@ -1206,43 +1330,48 @@ export class GpuSwarm extends SchoolDirector implements SwarmSystem {
     U[95] = this.arc;
     U[96] = this.sparkLeft > 0 ? stepChance(GPU_TUNING.sparkP, dt) : 0;
     U[97] = this.lureWaveR >= 0 ? stepChance(GPU_TUNING.lureP, dt) : 0;
+    U[98] = P.crowdDim ?? 0;
+    U[99] = this.parity;
 
     // ---- Pack events ----
     const batch = this.pending.splice(0, MAX_EVENTS);
     U[7] = batch.length;
-    this.eventU32.fill(0);
-    for (let k = 0; k < batch.length; k++) {
-      const ev = batch[k];
-      const b = k * EVENT_STRIDE;
-      this.eventU32[b] = ev.kind;
-      this.eventU32[b + 1] = ev.index ?? 0;
-      this.eventU32[b + 2] = ev.needsResolve ? 1 : 0;
-      const c = ev.center ?? [0, 0, 0];
-      this.eventF32[b + 4] = c[0];
-      this.eventF32[b + 5] = c[1];
-      this.eventF32[b + 6] = c[2];
-      this.eventF32[b + 7] = ev.radius ?? 0;
-      const dir = ev.dir ?? [0, 0, 0];
-      this.eventF32[b + 8] = dir[0];
-      this.eventF32[b + 9] = dir[1];
-      this.eventF32[b + 10] = dir[2];
-      this.eventF32[b + 11] = ev.sign ?? 1;
-      const misc = ev.misc ?? [0, 0, 0, 0];
-      this.eventF32[b + 12] = misc[0];
-      this.eventF32[b + 13] = misc[1];
-      this.eventF32[b + 14] = misc[2];
-      this.eventF32[b + 15] = misc[3];
-    }
-
     const q = this.device.queue;
     q.writeBuffer(this.uniformsB, 0, U);
-    q.writeBuffer(this.eventsB, 0, this.eventData);
-    q.writeBuffer(this.lureCountB, 8, LURE_POP_ZERO);
+    if (batch.length > 0) {
+      this.eventU32.fill(0, 0, batch.length * EVENT_STRIDE);
+      for (let k = 0; k < batch.length; k++) {
+        const ev = batch[k];
+        const b = k * EVENT_STRIDE;
+        this.eventU32[b] = ev.kind;
+        this.eventU32[b + 1] = ev.index ?? 0;
+        this.eventU32[b + 2] = ev.needsResolve ? 1 : 0;
+        const c = ev.center ?? [0, 0, 0];
+        this.eventF32[b + 4] = c[0];
+        this.eventF32[b + 5] = c[1];
+        this.eventF32[b + 6] = c[2];
+        this.eventF32[b + 7] = ev.radius ?? 0;
+        const dir = ev.dir ?? [0, 0, 0];
+        this.eventF32[b + 8] = dir[0];
+        this.eventF32[b + 9] = dir[1];
+        this.eventF32[b + 10] = dir[2];
+        this.eventF32[b + 11] = ev.sign ?? 1;
+        const misc = ev.misc ?? [0, 0, 0, 0];
+        this.eventF32[b + 12] = misc[0];
+        this.eventF32[b + 13] = misc[1];
+        this.eventF32[b + 14] = misc[2];
+        this.eventF32[b + 15] = misc[3];
+      }
+      q.writeBuffer(this.eventsB, 0, this.eventData, 0, batch.length * EVENT_STRIDE * 4);
+    }
+    if (this.lureInterest > 0 || this.lurePop > 0) {
+      q.writeBuffer(this.lureCountB, 8, LURE_POP_ZERO);
+    }
 
     // ---- Encode the frame ----
     const g = this.groups;
     const pr = this.parity as 0 | 1;
-    const enc = this.device.createCommandEncoder({ label: "sim-frame" });
+    enc.clearBuffer(this.gridAtomics, 0, (CELLS + FINE_CELLS) * 4);
     const pass = enc.beginComputePass({ label: "sim" });
     const run = (
       pipeline: GPUComputePipeline,
@@ -1254,7 +1383,6 @@ export class GpuSwarm extends SchoolDirector implements SwarmSystem {
       pass.dispatchWorkgroups(workgroups);
     };
     const nWg256 = Math.ceil(this.count / 256);
-    run(this.pipelines.clear, g.clear, Math.ceil((CELLS + FINE_CELLS) / 256));
     run(this.pipelines.count, g.count[pr], nWg256);
     run(this.pipelines.scanReduce, g.scan, SCAN_BLOCKS_COARSE + SCAN_BLOCKS_FINE);
     run(this.pipelines.scanBlocks, g.scan, 2); // one workgroup per grid
@@ -1273,46 +1401,40 @@ export class GpuSwarm extends SchoolDirector implements SwarmSystem {
       enc.copyBufferToBuffer(this.lureCountB, 0, st.buf, 32, 16);
       st.state = "pending";
     }
-    q.submit([enc.finish()]);
-
-    if (st && st.state === "pending") {
-      st.state = "mapping";
-      st.buf
-        .mapAsync(GPUMapMode.READ)
-        .then(() => {
-          const v = new Float32Array(st.buf.getMappedRange());
-          this.centroid = { x: v[0], y: v[1], z: v[2] };
-          this.meanSpeed = v[4] / Math.max(1, this.count);
-          this.hotGlowCount = v[5];
-          // [1].z = Σ|pos − cen|² over flock fish (see WGSL_REDUCE).
-          this.rmsRadius = Math.sqrt(Math.max(0, v[6]) / Math.max(1, v[3]));
-          // [1].w = Σfear over active fish.
-          this.meanFear = v[7] / Math.max(1, this.count);
-          this.lurePop = new Uint32Array(v.buffer, 32, 4)[2];
-          st.buf.unmap();
-          st.state = "free";
-        })
-        .catch(() => {
-          st.state = "free"; // buffer destroyed mid-map (rebuild)
-        });
-    }
 
     this.parity = 1 - this.parity;
+
+    if (st && st.state === "pending") {
+      return () => {
+        st.state = "mapping";
+        st.buf
+          .mapAsync(GPUMapMode.READ)
+          .then(() => {
+            const v = new Float32Array(st.buf.getMappedRange());
+            this.centroid = { x: v[0], y: v[1], z: v[2] };
+            this.meanSpeed = v[4] / Math.max(1, this.count);
+            this.hotGlowCount = v[5];
+            // [1].z = Σ|pos − cen|² over flock fish (see WGSL_REDUCE).
+            this.rmsRadius = Math.sqrt(Math.max(0, v[6]) / Math.max(1, v[3]));
+            // [1].w = Σfear over active fish.
+            this.meanFear = v[7] / Math.max(1, this.count);
+            this.lurePop = new Uint32Array(v.buffer, 32, 4)[2];
+            st.buf.unmap();
+            st.state = "free";
+          })
+          .catch(() => {
+            st.state = "free"; // buffer destroyed mid-map (rebuild)
+          });
+      };
+    }
+    return null;
   }
 
-  /** Buffers holding the *latest* particle state (after update's swap). */
-  currentDyn(): GPUBuffer {
-    return this.dyn![this.parity];
-  }
-  /** Which of dynBuffers() is current — renderer picks its bind group by it. */
-  /**
-   * Profiling only (src/gpu/profile.ts): encode one stage of the sim frame
-   * `k` times in a compute pass of its own. Repeats scramble this frame's
-   * grids (count and scatter are atomic) and may run in-place state ahead
-   * by k steps; the next real frame clears and rebuilds, so at most it
-   * blips.
-   */
   encodeStage(enc: GPUCommandEncoder, stage: SimStage, k: number): void {
+    if (stage === "clear") {
+      for (let i = 0; i < k; i++) enc.clearBuffer(this.gridAtomics, 0, (CELLS + FINE_CELLS) * 4);
+      return;
+    }
     const p = this.pipelines;
     const g = this.groups;
     const pr = this.parity as 0 | 1;
@@ -1324,8 +1446,7 @@ export class GpuSwarm extends SchoolDirector implements SwarmSystem {
       pass.dispatchWorkgroups(workgroups);
     };
     for (let i = 0; i < k; i++) {
-      if (stage === "clear") run(p.clear, g.clear, Math.ceil((CELLS + FINE_CELLS) / 256));
-      else if (stage === "count") run(p.count, g.count[pr], nWg256);
+      if (stage === "count") run(p.count, g.count[pr], nWg256);
       else if (stage === "scan") {
         run(p.scanReduce, g.scan, SCAN_BLOCKS_COARSE + SCAN_BLOCKS_FINE);
         run(p.scanBlocks, g.scan, 2);
@@ -1343,16 +1464,10 @@ export class GpuSwarm extends SchoolDirector implements SwarmSystem {
   currentParity(): 0 | 1 {
     return this.parity as 0 | 1;
   }
-  dynBuffers(): [GPUBuffer, GPUBuffer] {
-    return this.dyn!;
+  hotBuffers(): [GPUBuffer, GPUBuffer] {
+    return this.hot!;
   }
-  selfBuffer(): GPUBuffer {
-    return this.selfB;
-  }
-  staticsBuffer(): GPUBuffer {
-    return this.statB;
-  }
-  /** Grid buffer; fine-cell starts sit at offset 0 (crowd dim reads them). */
+  /** Grid buffer; fine-cell starts sit at offset 0. */
   gridDataBuffer(): GPUBuffer {
     return this.gridData;
   }
@@ -1373,26 +1488,29 @@ export class GpuSwarm extends SchoolDirector implements SwarmSystem {
   async readState(): Promise<GpuStateSnapshot> {
     const n = this.count;
     const dev = this.device;
-    const dynStage = dev.createBuffer({
-      label: "readState-dyn",
+    const pr = this.parity as 0 | 1;
+    const hotStage = dev.createBuffer({
+      label: "readState-hot",
+      size: n * 64,
+      usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ,
+    });
+    const coldStage = dev.createBuffer({
+      label: "readState-cold",
       size: n * 48,
       usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ,
     });
-    const selfStage = dev.createBuffer({
-      label: "readState-self",
-      size: n * 32,
-      usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ,
-    });
     const enc = dev.createCommandEncoder();
-    enc.copyBufferToBuffer(this.currentDyn(), 0, dynStage, 0, n * 48);
-    enc.copyBufferToBuffer(this.selfB, 0, selfStage, 0, n * 32);
+    enc.copyBufferToBuffer(this.hot![pr], 0, hotStage, 0, n * 64);
+    enc.copyBufferToBuffer(this.cold[pr], 0, coldStage, 0, n * 48);
     dev.queue.submit([enc.finish()]);
     await Promise.all([
-      dynStage.mapAsync(GPUMapMode.READ),
-      selfStage.mapAsync(GPUMapMode.READ),
+      hotStage.mapAsync(GPUMapMode.READ),
+      coldStage.mapAsync(GPUMapMode.READ),
     ]);
-    const dyn = new Float32Array(dynStage.getMappedRange());
-    const selfD = new Float32Array(selfStage.getMappedRange());
+    const hotBuf = hotStage.getMappedRange();
+    const hotF = new Float32Array(hotBuf);
+    const hotU = new Uint32Array(hotBuf);
+    const coldF = new Float32Array(coldStage.getMappedRange());
 
     const out: GpuStateSnapshot = {
       pos: new Float32Array(n * 3),
@@ -1406,24 +1524,25 @@ export class GpuSwarm extends SchoolDirector implements SwarmSystem {
       pointer: { ...this.pointer },
     };
     for (let i = 0; i < n; i++) {
-      const d = i * 12;
-      out.pos[i * 3] = dyn[d];
-      out.pos[i * 3 + 1] = dyn[d + 1];
-      out.pos[i * 3 + 2] = dyn[d + 2];
-      out.energy[i] = dyn[d + 3];
-      out.vel[i * 3] = dyn[d + 4];
-      out.vel[i * 3 + 1] = dyn[d + 5];
-      out.vel[i * 3 + 2] = dyn[d + 6];
-      out.fear[i] = dyn[d + 7];
-      out.pulse[i * 3] = dyn[d + 8];
-      out.pulse[i * 3 + 1] = dyn[d + 9];
-      out.pulse[i * 3 + 2] = dyn[d + 10];
-      out.pulseSign[i] = dyn[d + 11];
-      out.glow[i] = selfD[i * 8];
-      out.mode[i] = selfD[i * 8 + 7] & 3;
+      const h = i * 16;
+      const c = i * 12;
+      out.pos[i * 3] = hotF[h];
+      out.pos[i * 3 + 1] = hotF[h + 1];
+      out.pos[i * 3 + 2] = hotF[h + 2];
+      out.energy[i] = hotF[h + 3];
+      out.vel[i * 3] = hotF[h + 4];
+      out.vel[i * 3 + 1] = hotF[h + 5];
+      out.vel[i * 3 + 2] = hotF[h + 6];
+      out.fear[i] = hotF[h + 7];
+      out.glow[i] = hotF[h + 12];
+      out.mode[i] = hotU[h + 14] & 3;
+      out.pulse[i * 3] = coldF[c];
+      out.pulse[i * 3 + 1] = coldF[c + 1];
+      out.pulse[i * 3 + 2] = coldF[c + 2];
+      out.pulseSign[i] = coldF[c + 3];
     }
-    dynStage.destroy();
-    selfStage.destroy();
+    hotStage.destroy();
+    coldStage.destroy();
     return out;
   }
 
@@ -1439,6 +1558,8 @@ export type SimStage = "clear" | "count" | "scan" | "scatter" | "sim" | "reduce"
 export interface GpuApp {
   system: GpuSwarm;
   render: () => void;
+  /** Encode sim + render into a single command buffer and submit once. */
+  stepAndRender: (dt: number) => void;
   /** Per-stage GPU cost on this device (src/gpu/profile.ts). */
   profile: (opts?: ProfileOptions) => Promise<StageReport>;
   resize: (width: number, height: number, dpr: number) => void;
@@ -1461,7 +1582,12 @@ export async function createGpuApp(
 ): Promise<
   GpuApp & { device: GPUDevice; lost: Promise<GPUDeviceLostInfo> }
 > {
-  const device = await adapter.requestDevice({ label: "bioluminescent" });
+  const requiredFeatures: GPUFeatureName[] = [];
+  if (adapter.features.has("shader-f16")) requiredFeatures.push("shader-f16");
+  const device = await adapter.requestDevice({
+    label: "bioluminescent",
+    requiredFeatures,
+  });
   device.addEventListener("uncapturederror", (e) => {
     console.error("[webgpu]", (e as GPUUncapturedErrorEvent).error.message);
   });
@@ -1497,6 +1623,13 @@ export async function createGpuApp(
     device,
     lost,
     render: () => renderer.render(),
+    stepAndRender: (dt: number) => {
+      const enc = device.createCommandEncoder({ label: "frame" });
+      const postSubmit = system.encodeUpdate(dt, enc);
+      renderer.encodeRender(enc);
+      device.queue.submit([enc.finish()]);
+      postSubmit?.();
+    },
     profile: (opts) => profileStages(device, system, renderer, opts),
     resize: (w, h, dpr) => {
       system.updateRendererSize(w / 2, h / 2);

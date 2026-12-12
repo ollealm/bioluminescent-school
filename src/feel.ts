@@ -36,7 +36,7 @@ export function resolveFeel(
   const override = Number.isFinite(countOverride) && countOverride >= 1
     ? Math.max(64, Math.floor(countOverride))
     : 0;
-  let count = carry?.count ?? (override || (coarse ? 20000 : 25000));
+  let count = carry?.count ?? (override || (coarse ? 25000 : 50000));
 
   if (backend === "cpu") {
     const { count: cpuCount = 4000, ...overrides } = feel.cpu ?? {};

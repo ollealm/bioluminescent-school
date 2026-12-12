@@ -111,13 +111,16 @@ export async function profileStages(
   src.destroy();
   dst.destroy();
 
-  // A real frame, as the governor sees it.
+  // A real frame, as the governor sees it (single-submit sim + render).
   const frames: number[] = [];
   const cpu: number[] = [];
   for (let i = 0; i <= samples; i++) {
     const t0 = performance.now();
-    system.update(1 / 60);
-    renderer.render();
+    const enc = device.createCommandEncoder({ label: "profile:frame" });
+    const postSubmit = system.encodeUpdate(1 / 60, enc);
+    renderer.encodeRender(enc);
+    q.submit([enc.finish()]);
+    postSubmit?.();
     const t1 = performance.now();
     await q.onSubmittedWorkDone();
     if (i > 0) {

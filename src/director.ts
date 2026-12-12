@@ -24,8 +24,8 @@ export abstract class SchoolDirector {
 
   private mood = M_CRUISE;
   private moodTimer = 6;
-  /** Dev test control: pin the director to one mood (index), null = the FSM. */
-  private forced: number | null = null;
+  /** Dev test control: pin the director to one mood (index), -1 = the FSM. */
+  private forced = -1;
   protected headX = 1;
   protected headY = 0;
   protected headZ = 0;
@@ -99,7 +99,7 @@ export abstract class SchoolDirector {
   }
 
   get forcedMood(): string | null {
-    return this.forced === null ? null : MOOD_NAMES[this.forced];
+    return this.forced < 0 ? null : MOOD_NAMES[this.forced];
   }
 
   /**
@@ -108,14 +108,14 @@ export abstract class SchoolDirector {
    */
   forceMood(name: string | null): void {
     const i = name === null ? -1 : MOOD_NAMES.indexOf(name);
-    this.forced = i < 0 ? null : i;
-    if (this.forced !== null) this.enterForced();
+    this.forced = i < 0 ? -1 : i;
+    if (this.forced >= 0) this.enterForced();
   }
 
   /** Re-enter the pinned mood; startle goes through startle() so its pocket fires again. */
   private enterForced(): void {
     if (this.forced === M_STARTLE) this.startle();
-    else this.enterMood(this.forced!);
+    else this.enterMood(this.forced);
   }
 
   /** RMS radius of a uniform ball filling 0.8 × the tank: R·√(3/5). */
@@ -127,7 +127,7 @@ export abstract class SchoolDirector {
     this.startlePocket(at);
     // While pinned to another mood a startle is just its pocket, so the
     // forced mood stays isolated.
-    if (this.forced === null || this.forced === M_STARTLE) this.enterMood(M_STARTLE);
+    if (this.forced < 0 || this.forced === M_STARTLE) this.enterMood(M_STARTLE);
   }
 
   private enterMood(mood: number): void {
@@ -337,7 +337,7 @@ export abstract class SchoolDirector {
     this.moodTimer -= dt;
     if (this.moodTimer <= 0) {
       // Pinned: re-enter so turn keeps turning and contract keeps contracting.
-      if (this.forced !== null) this.enterForced();
+      if (this.forced >= 0) this.enterForced();
       else this.enterMood(this.mood === M_STARTLE ? M_CRUISE : this.pickNextMood());
     }
 
@@ -350,7 +350,7 @@ export abstract class SchoolDirector {
     this.alarmCooldown -= dt;
     if (
       P.collapse > 0 &&
-      this.forced === null &&
+      this.forced < 0 &&
       this.alarmPeak > 0.08 &&
       this.alarm < 0.5 * this.alarmPeak &&
       this.mood !== M_CONTRACT &&

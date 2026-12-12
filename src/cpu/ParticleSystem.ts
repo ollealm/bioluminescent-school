@@ -30,33 +30,30 @@ const RETURN = 2;
 // centered on the origin; positions outside clamp to border cells (distance
 // checks still filter, so far-flung wanderers stay correct, just unbucketed).
 const D = TUNING.gridDim;
-const D2 = D * D;
 const CELLS = D * D * D;
+const D_MASK = D - 1;
+const D_SHIFT = Math.round(Math.log2(D));
+const D2_SHIFT = D_SHIFT * 2;
+if ((D & D_MASK) !== 0 || 1 << D_SHIFT !== D) {
+  throw new Error("TUNING.gridDim must be a power of two");
+}
 const MAX_NEIGHBORS = TUNING.maxNeighbors;
 const MAX_FORCE = TUNING.maxForce;
+const MAX_FORCE2 = MAX_FORCE * MAX_FORCE;
+const INV_CONTAG_SPAN = 1 / (1 - TUNING.contagiousAbove);
+const GLOW_KNEE2 = TUNING.glowKnee * TUNING.glowKnee;
 
 // Stratified neighbor sampling (GPU_TUNING.sampleCandidates): candidates
-// examined per fish, split over the 27 cells by population.
+// examined per fish from an L1-resident uniformly-shuffled 27-cell pool.
 const SAMPLE_CAND = GPU_TUNING.sampleCandidates;
-// The 27 neighbor-cell offsets, x fastest (the GPU kernel's OFFS order).
-const OFF_X = new Int8Array(27);
-const OFF_Y = new Int8Array(27);
-const OFF_Z = new Int8Array(27);
-for (let k = 0; k < 27; k++) {
-  OFF_X[k] = (k % 3) - 1;
-  OFF_Y[k] = (((k / 3) | 0) % 3) - 1;
-  OFF_Z[k] = ((k / 9) | 0) - 1;
-}
-// Scratch for the fish being stepped: flat cell index per offset (-1 =
-// off-grid), and the reservoir of accepted neighbor indices.
-const nbCell = new Int32Array(27);
-const nbJ = new Int32Array(MAX_NEIGHBORS);
+/** Partial Fisher-Yates cap for multi-fish coarse cells (> 2.5× SAMPLE_CAND). */
+const POOL_SHUFFLE_K = 256;
 
-/** PCG hash, u32 in and out: the GPU kernel's `pcg`, bit for bit. */
-function pcg(v: number): number {
-  const s = (Math.imul(v, 747796405) + 2891336453) >>> 0;
-  const w = Math.imul((s >>> ((s >>> 28) + 4)) ^ s, 277803737) >>> 0;
-  return ((w >>> 22) ^ w) >>> 0;
+/** PCG hash in signed int32 registers (no float64 boxing in V8 or JSC). */
+function pcg32(v: number): number {
+  const s = (Math.imul(v, 747796405) + 2891336453) | 0;
+  const w = Math.imul((s >>> ((s >>> 28) + 4)) ^ s, 277803737);
+  return (w >>> 22) ^ w;
 }
 
 // Contagion gain on this engine, calibrated separately from the GPU's
@@ -84,6 +81,16 @@ const [FX, FY, FZ] = GPU_TUNING.fineGridDims;
 const FXY = FX * FY;
 const FCELLS = FX * FY * FZ;
 const F_INV = 1 / GPU_TUNING.fineCellSize;
+
+// 13 strictly-forward neighbor offsets for symmetric (Newton's 3rd law)
+// pairwise fine-grid collision: every adjacent cell pair {c1, c2} is visited once.
+const FWD_OX = new Int8Array([1, -1, 0, 1, -1, 0, 1, -1, 0, 1, -1, 0, 1]);
+const FWD_OY = new Int8Array([0, 1, 1, 1, -1, -1, -1, 0, 0, 0, 1, 1, 1]);
+const FWD_OZ = new Int8Array([0, 0, 0, 0, 1, 1, 1, 1, 1, 1, 1, 1, 1]);
+const FWD_DC = new Int32Array(13);
+for (let m = 0; m < 13; m++) {
+  FWD_DC[m] = FWD_OX[m] + FWD_OY[m] * FX + FWD_OZ[m] * FXY;
+}
 
 // Crowd-dim density grid: counts only, cells of half a perception radius.
 // The flocking scan stops at 16 neighbors, so it can't tell a crowded core
@@ -125,42 +132,6 @@ function shapeAniso(
   ANISO[0] = px * a + (x - px) * b;
   ANISO[1] = py * a + (y - py) * b;
   ANISO[2] = pz * a + (z - pz) * b;
-}
-
-/**
- * Counting sort of fish into grid cells by cellOf, touching only cells
- * that hold fish: O(n) per frame instead of O(cells) (the 262k-cell fine
- * grid's clear and scan were 0.5 ms of a 6.3 ms step at 2,500 fish).
- * Ranges are laid out in first-touched order; every reader goes through
- * start[c] and count[c], and each cell's entries keep ascending fish order,
- * so lookups are unchanged. On entry `count` is zero except the cells in
- * touched[0, touchedN), which are cleared first. Returns the new touchedN.
- */
-function sortIntoCells(
-  n: number,
-  cellOf: Int32Array,
-  count: Int32Array,
-  start: Int32Array,
-  entries: Int32Array,
-  touched: Int32Array,
-  touchedN: number,
-): number {
-  for (let k = 0; k < touchedN; k++) count[touched[k]] = 0;
-  let tn = 0;
-  for (let i = 0; i < n; i++) {
-    const c = cellOf[i];
-    if (count[c]++ === 0) touched[tn++] = c;
-  }
-  let sum = 0;
-  for (let k = 0; k < tn; k++) {
-    const c = touched[k];
-    start[c] = sum;
-    sum += count[c];
-  }
-  // Starts double as scatter cursors, then shift back.
-  for (let i = 0; i < n; i++) entries[start[cellOf[i]]++] = i;
-  for (let k = 0; k < tn; k++) start[touched[k]] -= count[touched[k]];
-  return tn;
 }
 
 /**
@@ -268,7 +239,6 @@ export class ParticleSystem extends SchoolDirector implements SwarmSystem {
   // along increasing indices, and made motion depend on array order (two
   // fish swapping indices reversed their drift). The GPU reads last frame's
   // buffer the same way.
-  private posPrev!: Float32Array;
   private velPrev!: Float32Array;
   private energyPrev!: Float32Array;
   private fearPrev!: Float32Array;
@@ -283,19 +253,43 @@ export class ParticleSystem extends SchoolDirector implements SwarmSystem {
   private gridCount = new Int32Array(CELLS);
   private gridStart = new Int32Array(CELLS);
   private gridEntries!: Int32Array;
+  private coarseX!: Float32Array;
+  private coarseY!: Float32Array;
+  private coarseZ!: Float32Array;
   private cellOf!: Int32Array;
+  // L1-resident scratch pool for the current coarse cell's 27-cell neighborhood
+  private poolJ!: Int32Array;
+  private poolX!: Float32Array;
+  private poolY!: Float32Array;
+  private poolZ!: Float32Array;
+  private poolN = 0;
+  private poolLim = 0;
+  private poolRng = 1;
   /** Cells holding fish last frame (cleared at the next sort). */
   private gridTouched!: Int32Array;
   private gridTouchedN = 0;
   /** Stepped-frame counter: seeds the per-frame neighbor sampling hash. */
   private frameNo = 0;
-  // Fine collision grid (same counting sort)
+  // Fine collision grid (same counting sort + symmetric pairwise push arrays)
   private fineCount = new Int32Array(FCELLS);
   private fineStart = new Int32Array(FCELLS);
   private fineEntries!: Int32Array;
+  private fineX!: Float32Array;
+  private fineY!: Float32Array;
+  private fineZ!: Float32Array;
   private fineCellOf!: Int32Array;
   private fineTouched!: Int32Array;
   private fineTouchedN = 0;
+  private hpXArr!: Float32Array;
+  private hpYArr!: Float32Array;
+  private hpZArr!: Float32Array;
+  // Static per-fish jitter trig (seed never changes; turns 3 Math.sin/fish into FMA)
+  private jSin1!: Float32Array;
+  private jCos1!: Float32Array;
+  private jSin2!: Float32Array;
+  private jCos2!: Float32Array;
+  private jSin3!: Float32Array;
+  private jCos3!: Float32Array;
 
   // Crowd dim (counts only; cleared through the touched list like the grids)
   private crowdCount = new Int32Array(CXY * CZ);
@@ -493,28 +487,21 @@ export class ParticleSystem extends SchoolDirector implements SwarmSystem {
       uniform float uStretch;
       uniform float uFlashSize;
       uniform float uSwim;
+      uniform float uOpacity;
+      uniform float uFlashBright;
+      uniform float uMotionGlow;
+      uniform vec3 uFlashColor;
       uniform int uStyle;
 
-      varying vec3 vColor;
-      varying float vEnergy;
-      varying float vSeed;
-      varying float vTw;
-      varying float vGlow;
-      varying float vFade;
+      varying vec3 vBaseCol;
+      varying vec2 vBrightAlpha;
       varying vec2 vDir;
       varying float vStretch;
       varying float vTaper;
 
       void main() {
-        vColor = color;
-        vEnergy = aEnergy;
-        vSeed = aSeed;
-        vGlow = aGlow;
-        vFade = aFade;
-
         // Slow per-particle brightness oscillation ("breathing" of individuals)
         float tw = 1.0 - uTwinkle * 0.5 * (0.5 + 0.5 * sin(uTime * (0.5 + aSeed * 1.9) + aSeed * 87.0));
-        vTw = tw;
 
         vec4 mv = modelViewMatrix * vec4(position, 1.0);
 
@@ -525,15 +512,29 @@ export class ParticleSystem extends SchoolDirector implements SwarmSystem {
         bool swimming = uSwim > 0.5 && uStyle == 0;
         vec2 motion = vv.xy;
         if (swimming) motion += mv.xy * (vv.z / max(-mv.z, 0.1));
-        float sp = length(motion);
+        float sp2 = dot(motion, motion);
+        float invSp = inversesqrt(max(sp2, 1e-12));
+        float sp = sp2 * invSp;
         float size = aSize * uSize * (1.0 + aEnergy * uFlashSize) * (0.72 + 0.28 * tw);
         float basePx = size * uDpr * (340.0 / -mv.z);
         vTaper = swimming ? min(1.0, uStretch * 2.0) * smoothstep(0.15, 1.65, sp)
           * smoothstep(3.0, 7.0, basePx) * ${GPU_TUNING.swimTaper} : 0.0;
         float slender = 1.0 + 0.68 * vTaper;
         float st = (1.0 + uStretch * min(sp * 0.16, 1.7)) * slender;
-        vDir = sp > 0.001 ? motion / sp : vec2(1.0, 0.0);
+        vDir = sp > 0.001 ? motion * invSp : vec2(1.0, 0.0);
         vStretch = st * slender;
+
+        // Per-particle shading hoisted out of the fragment shader.
+        float e = clamp(aEnergy, 0.0, 1.0);
+        float g = clamp(aGlow, 0.0, 1.0) * uMotionGlow;
+        vBaseCol = mix(color, uFlashColor, min(1.0, e * 0.45 + g * 0.15));
+        float bright = 1.0 + e * uFlashBright + g * 0.8;
+        float alpha = uOpacity * (0.35 + 0.65 * tw) * (1.0 + e * 0.5 + g * 0.3) * aFade;
+        if (uStyle == 3) {
+          float blink = 0.18 + 0.82 * pow(0.5 + 0.5 * sin(uTime * (0.9 + aSeed * 1.4) + aSeed * 92.0), 5.0);
+          alpha *= blink;
+        }
+        vBrightAlpha = vec2(bright, alpha);
 
         gl_PointSize = basePx * st;
         gl_Position = projectionMatrix * mv;
@@ -542,18 +543,9 @@ export class ParticleSystem extends SchoolDirector implements SwarmSystem {
 
     const fragmentShader = /* glsl */ `
       uniform int uStyle;
-      uniform float uTime;
-      uniform float uOpacity;
-      uniform float uFlashBright;
-      uniform float uMotionGlow;
-      uniform vec3 uFlashColor;
 
-      varying vec3 vColor;
-      varying float vEnergy;
-      varying float vSeed;
-      varying float vTw;
-      varying float vGlow;
-      varying float vFade;
+      varying vec3 vBaseCol;
+      varying vec2 vBrightAlpha;
       varying vec2 vDir;
       varying float vStretch;
       varying float vTaper;
@@ -571,41 +563,30 @@ export class ParticleSystem extends SchoolDirector implements SwarmSystem {
         float x = pr.x - 0.08 * vTaper;
         pr = vec2(x * (1.0 + vTaper * clamp(2.0 * x, -0.2, 0.4)),
           pr.y * (1.0 + vTaper * (max(-2.0 * x, 0.0) - 0.1)));
-        float d = length(pr) * 2.0;
-        if (d > 1.0) discard;
+        float d2 = dot(pr, pr) * 4.0;
+        if (d2 > 1.0) discard;
 
-        float core = exp(-d * d * 12.0);
+        float core = exp(-d2 * 12.0);
         float a;
 
-        if (uStyle == 0) {
-          // glow — soft gaussian blob
-          a = exp(-d * d * 4.5) * 0.8 + core * 0.6;
+        if (uStyle == 0 || uStyle == 3) {
+          // glow / firefly — soft gaussian blob (firefly blink baked into vBrightAlpha.y)
+          a = exp(-d2 * 4.5) * 0.8 + core * 0.6;
         } else if (uStyle == 1) {
           // orb — defined body with a faint halo
-          a = smoothstep(0.55, 0.38, d) * 0.9 + exp(-d * d * 2.6) * 0.3;
-        } else if (uStyle == 2) {
-          // spark — bright core with a flare along the swim axis
-          float c1 = exp(-pow(pr.x * 16.0, 2.0)) * exp(-pow(pr.y * 2.2, 2.0));
-          float c2 = exp(-pow(pr.y * 16.0, 2.0)) * exp(-pow(pr.x * 2.2, 2.0));
-          a = core * 0.85 + max(c1, c2) * 0.7;
+          float d = sqrt(d2);
+          a = smoothstep(0.55, 0.38, d) * 0.9 + exp(-d2 * 2.6) * 0.3;
         } else {
-          // firefly — glow with slow individual blinking
-          float blink = 0.18 + 0.82 * pow(0.5 + 0.5 * sin(uTime * (0.9 + vSeed * 1.4) + vSeed * 92.0), 5.0);
-          a = (exp(-d * d * 4.5) * 0.8 + core * 0.6) * blink;
+          // spark — bright core with a flare along the swim axis
+          float px2 = pr.x * pr.x;
+          float py2 = pr.y * pr.y;
+          float c1 = exp(-px2 * 256.0 - py2 * 4.84);
+          float c2 = exp(-py2 * 256.0 - px2 * 4.84);
+          a = core * 0.85 + max(c1, c2) * 0.7;
         }
 
-        // Excitement (cascade flash) + agitation (shear-triggered glow):
-        // both lean toward the palette's saturated flash hue and brighten —
-        // the creature glows, it doesn't detonate.
-        float e = clamp(vEnergy, 0.0, 1.0);
-        float g = clamp(vGlow, 0.0, 1.0) * uMotionGlow;
-        vec3 col = mix(vColor, uFlashColor, min(1.0, e * 0.45 + g * 0.15));
-        col *= 1.0 + e * uFlashBright + g * 0.8 + core * 0.55;
-
-        a *= uOpacity * (0.35 + 0.65 * vTw) * (1.0 + e * 0.5 + g * 0.3);
-        // Crowd dim: fish in cores denser than the school's mean fade, so
-        // additive pile-ups read as density, not one blown-out spot.
-        a *= vFade;
+        vec3 col = vBaseCol * (vBrightAlpha.x + core * 0.55);
+        a *= vBrightAlpha.y;
         gl_FragColor = vec4(col * a, a);
       }
     `;
@@ -672,7 +653,6 @@ export class ParticleSystem extends SchoolDirector implements SwarmSystem {
     this.fear = new Float32Array(cap);
     this.pulse = new Float32Array(cap * 3);
     this.pulseSign = new Float32Array(cap);
-    this.posPrev = new Float32Array(cap * 3);
     this.velPrev = new Float32Array(cap * 3);
     this.energyPrev = new Float32Array(cap);
     this.fearPrev = new Float32Array(cap);
@@ -682,9 +662,29 @@ export class ParticleSystem extends SchoolDirector implements SwarmSystem {
     this.social = new Float32Array(cap);
     this.gaitClock = new Float32Array(cap);
     this.gridEntries = new Int32Array(cap);
+    this.coarseX = new Float32Array(cap);
+    this.coarseY = new Float32Array(cap);
+    this.coarseZ = new Float32Array(cap);
     this.cellOf = new Int32Array(cap);
+    const poolCap = cap + SAMPLE_CAND + 16;
+    this.poolJ = new Int32Array(poolCap);
+    this.poolX = new Float32Array(poolCap);
+    this.poolY = new Float32Array(poolCap);
+    this.poolZ = new Float32Array(poolCap);
     this.fineEntries = new Int32Array(cap);
+    this.fineX = new Float32Array(cap);
+    this.fineY = new Float32Array(cap);
+    this.fineZ = new Float32Array(cap);
     this.fineCellOf = new Int32Array(cap);
+    this.hpXArr = new Float32Array(cap);
+    this.hpYArr = new Float32Array(cap);
+    this.hpZArr = new Float32Array(cap);
+    this.jSin1 = new Float32Array(cap);
+    this.jCos1 = new Float32Array(cap);
+    this.jSin2 = new Float32Array(cap);
+    this.jCos2 = new Float32Array(cap);
+    this.jSin3 = new Float32Array(cap);
+    this.jCos3 = new Float32Array(cap);
     // New touched lists for the new capacity: the counts they'd clear go now.
     this.gridCount.fill(0);
     this.fineCount.fill(0);
@@ -727,7 +727,14 @@ export class ParticleSystem extends SchoolDirector implements SwarmSystem {
 
       // Mostly small motes, a few large ones.
       sizes[i] = 0.5 + Math.pow(Math.random(), 1.6) * 0.9;
-      seeds[i] = Math.random();
+      const sd = Math.random();
+      seeds[i] = sd;
+      this.jSin1[i] = Math.sin(sd * 61.0);
+      this.jCos1[i] = Math.cos(sd * 61.0);
+      this.jSin2[i] = Math.sin(sd * 47.0);
+      this.jCos2[i] = Math.cos(sd * 47.0);
+      this.jSin3[i] = Math.sin(sd * 29.0);
+      this.jCos3[i] = Math.cos(sd * 29.0);
 
       // Individuality: pace, sociability, staggered swim rhythm.
       this.speedFactor[i] = 0.82 + Math.random() * 0.36;
@@ -823,7 +830,6 @@ export class ParticleSystem extends SchoolDirector implements SwarmSystem {
     }
     const a3 = from * 3;
     const b3 = to * 3;
-    this.posPrev.set(this.pos.subarray(a3, b3), a3);
     this.velPrev.set(this.vel.subarray(a3, b3), a3);
     this.pulsePrev.set(this.pulse.subarray(a3, b3), a3);
     this.energyPrev.fill(0, from, to);
@@ -1279,81 +1285,305 @@ export class ParticleSystem extends SchoolDirector implements SwarmSystem {
   // Spatial grid
   // ------------------------------------------------------------------
 
-  /** Clamped cell coordinate along one axis. */
-  private static cellCoord(v: number, invCell: number): number {
-    const c = Math.floor(v * invCell) + (D >> 1);
-    return c < 0 ? 0 : c >= D ? D - 1 : c;
-  }
-
   private buildGrid(invCell: number): void {
     const n = this.count;
-    for (let i = 0; i < n; i++) {
-      this.cellOf[i] =
-        ParticleSystem.cellCoord(this.pos[i * 3], invCell) +
-        ParticleSystem.cellCoord(this.pos[i * 3 + 1], invCell) * D +
-        ParticleSystem.cellCoord(this.pos[i * 3 + 2], invCell) * D2;
-      this.fineCellOf[i] =
-        ParticleSystem.fineCoord(this.pos[i * 3], FX) +
-        ParticleSystem.fineCoord(this.pos[i * 3 + 1], FY) * FX +
-        ParticleSystem.fineCoord(this.pos[i * 3 + 2], FZ) * FXY;
-    }
-    this.gridTouchedN = sortIntoCells(
-      n, this.cellOf, this.gridCount, this.gridStart, this.gridEntries,
-      this.gridTouched, this.gridTouchedN,
-    );
-    this.fineTouchedN = sortIntoCells(
-      n, this.fineCellOf, this.fineCount, this.fineStart, this.fineEntries,
-      this.fineTouched, this.fineTouchedN,
-    );
+    this.buildCoarseGrid(n, invCell);
+    this.buildFineGrid(n);
   }
 
-  // collide()'s result: the summed close-range push on one fish.
-  private hpX = 0;
-  private hpY = 0;
-  private hpZ = 0;
+  /** Counting sort into coarse cells, packing contiguous SoA coarseX/Y/Z. */
+  private buildCoarseGrid(n: number, invCell: number): void {
+    const pos = this.pos;
+    const cellOf = this.cellOf;
+    const count = this.gridCount;
+    const start = this.gridStart;
+    const entries = this.gridEntries;
+    const cX = this.coarseX;
+    const cY = this.coarseY;
+    const cZ = this.coarseZ;
+    const touched = this.gridTouched;
+    const halfD = D >> 1;
+    const maxD = D - 1;
 
-  /** The fine collision grid's push on fish i (into hpX/hpY/hpZ). */
-  private collide(
-    i: number, x: number, y: number, z: number,
-    posPrev: Float32Array, pushR: number, pushR2: number,
-  ): void {
-    let hpX = 0, hpY = 0, hpZ = 0;
-    const fx = ParticleSystem.fineCoord(x, FX);
-    const fy = ParticleSystem.fineCoord(y, FY);
-    const fz = ParticleSystem.fineCoord(z, FZ);
-    for (let oz = fz > 0 ? fz - 1 : 0; oz <= fz + 1 && oz < FZ; oz++) {
-      for (let oy = fy > 0 ? fy - 1 : 0; oy <= fy + 1 && oy < FY; oy++) {
-        const row = oy * FX + oz * FXY;
-        for (let ox = fx > 0 ? fx - 1 : 0; ox <= fx + 1 && ox < FX; ox++) {
-          const cell = ox + row;
-          const start = this.fineStart[cell];
-          const end = start + this.fineCount[cell];
-          for (let e = start; e < end; e++) {
-            const j = this.fineEntries[e];
-            if (j === i) continue;
-            const dx = posPrev[j * 3] - x;
-            const dy = posPrev[j * 3 + 1] - y;
-            const dz = posPrev[j * 3 + 2] - z;
-            const d2 = dx * dx + dy * dy + dz * dz;
-            if (d2 >= pushR2) continue;
-            const d = Math.max(Math.sqrt(d2), 1e-4);
-            const k = ((1 - d / pushR) * GPU_TUNING.pairPush) / d;
-            hpX -= dx * k;
-            hpY -= dy * k;
-            hpZ -= dz * k;
+    for (let k = 0; k < this.gridTouchedN; k++) count[touched[k]] = 0;
+    let tn = 0;
+    for (let i = 0, i3 = 0; i < n; i++, i3 += 3) {
+      let cx = Math.floor(pos[i3] * invCell) + halfD;
+      cx = cx < 0 ? 0 : cx > maxD ? maxD : cx;
+      let cy = Math.floor(pos[i3 + 1] * invCell) + halfD;
+      cy = cy < 0 ? 0 : cy > maxD ? maxD : cy;
+      let cz = Math.floor(pos[i3 + 2] * invCell) + halfD;
+      cz = cz < 0 ? 0 : cz > maxD ? maxD : cz;
+      const c = cx + (cy << D_SHIFT) + (cz << D2_SHIFT);
+      cellOf[i] = c;
+      if (count[c]++ === 0) touched[tn++] = c;
+    }
+    let sum = 0;
+    for (let k = 0; k < tn; k++) {
+      const c = touched[k];
+      start[c] = sum;
+      sum += count[c];
+    }
+    for (let i = 0, i3 = 0; i < n; i++, i3 += 3) {
+      const s = start[cellOf[i]]++;
+      entries[s] = i;
+      cX[s] = pos[i3];
+      cY[s] = pos[i3 + 1];
+      cZ[s] = pos[i3 + 2];
+    }
+    for (let k = 0; k < tn; k++) {
+      const c = touched[k];
+      start[c] -= count[c];
+    }
+    this.gridTouchedN = tn;
+  }
+
+  /**
+   * Gather cell c's non-empty 27-cell neighborhood into the L1-resident scratch
+   * pool and uniformly shuffle it. Because the pool is uniformly shuffled, each
+   * fish in cell c can scan from its own random offset and stop at 16 accepts
+   * with zero grid-plane bias and zero reservoir sampling overhead.
+   */
+  private buildCellPool(c: number, cntC: number): void {
+    const count = this.gridCount;
+    const start = this.gridStart;
+    const entries = this.gridEntries;
+    const cX = this.coarseX;
+    const cY = this.coarseY;
+    const cZ = this.coarseZ;
+    const pJ = this.poolJ;
+    const pX = this.poolX;
+    const pY = this.poolY;
+    const pZ = this.poolZ;
+    const maxD = D - 1;
+    const cx = c & D_MASK;
+    const cy = (c >> D_SHIFT) & D_MASK;
+    const cz = c >> D2_SHIFT;
+    const ozLo = cz > 0 ? -1 : 0;
+    const ozHi = cz < maxD ? 1 : 0;
+    const oyLo = cy > 0 ? -1 : 0;
+    const oyHi = cy < maxD ? 1 : 0;
+    const oxLo = cx > 0 ? -1 : 0;
+    const oxHi = cx < maxD ? 1 : 0;
+
+    let tot = 0;
+    for (let oz = ozLo; oz <= ozHi; oz++) {
+      const zOff = (cz + oz) << D2_SHIFT;
+      for (let oy = oyLo; oy <= oyHi; oy++) {
+        const row = zOff + ((cy + oy) << D_SHIFT);
+        for (let ox = oxLo; ox <= oxHi; ox++) {
+          const nc = row + cx + ox;
+          const cnt = count[nc];
+          if (cnt === 0) continue;
+          const s0 = start[nc];
+          const sEnd = s0 + cnt;
+          for (let e = s0; e < sEnd; e++) {
+            pJ[tot] = entries[e];
+            pX[tot] = cX[e];
+            pY[tot] = cY[e];
+            pZ[tot] = cZ[e];
+            tot++;
           }
         }
       }
     }
-    this.hpX = hpX;
-    this.hpY = hpY;
-    this.hpZ = hpZ;
+    const lim = tot < SAMPLE_CAND ? tot : SAMPLE_CAND;
+    this.poolLim = lim;
+    if (tot <= 1) {
+      this.poolN = tot;
+      return;
+    }
+
+    let rng = this.poolRng;
+    let poolN = tot;
+    const K = cntC === 1 ? SAMPLE_CAND : POOL_SHUFFLE_K;
+    if (tot > K) {
+      for (let a = 0; a < K; a++) {
+        rng ^= rng << 13; rng ^= rng >>> 17; rng ^= rng << 5;
+        const b = a + (Math.imul(rng >>> 16, tot - a) >>> 16);
+        const tj = pJ[a]; pJ[a] = pJ[b]; pJ[b] = tj;
+        const tx = pX[a]; pX[a] = pX[b]; pX[b] = tx;
+        const ty = pY[a]; pY[a] = pY[b]; pY[b] = ty;
+        const tz = pZ[a]; pZ[a] = pZ[b]; pZ[b] = tz;
+      }
+      poolN = K;
+    } else if (tot > MAX_NEIGHBORS) {
+      for (let a = tot - 1; a > 0; a--) {
+        rng ^= rng << 13; rng ^= rng >>> 17; rng ^= rng << 5;
+        const b = Math.imul(rng >>> 16, a + 1) >>> 16;
+        const tj = pJ[a]; pJ[a] = pJ[b]; pJ[b] = tj;
+        const tx = pX[a]; pX[a] = pX[b]; pX[b] = tx;
+        const ty = pY[a]; pY[a] = pY[b]; pY[b] = ty;
+        const tz = pZ[a]; pZ[a] = pZ[b]; pZ[b] = tz;
+      }
+    }
+    this.poolRng = rng;
+    this.poolN = poolN;
+
+    // Duplicate wrap tail so every cyclic slice [off .. off + lim) is 1 flat loop.
+    if (cntC > 1 && poolN > MAX_NEIGHBORS) {
+      for (let a = 0; a < lim; a++) {
+        pJ[poolN + a] = pJ[a];
+        pX[poolN + a] = pX[a];
+        pY[poolN + a] = pY[a];
+        pZ[poolN + a] = pZ[a];
+      }
+    }
   }
 
-  /** Clamped fine-grid coordinate along one axis. */
-  private static fineCoord(v: number, dim: number): number {
-    const c = Math.floor(v * F_INV) + (dim >> 1);
-    return c < 0 ? 0 : c >= dim ? dim - 1 : c;
+  /** Counting sort into fine collision cells, packing contiguous SoA fineX/Y/Z. */
+  private buildFineGrid(n: number): void {
+    const pos = this.pos;
+    const cellOf = this.fineCellOf;
+    const count = this.fineCount;
+    const start = this.fineStart;
+    const entries = this.fineEntries;
+    const fX = this.fineX;
+    const fY = this.fineY;
+    const fZ = this.fineZ;
+    const touched = this.fineTouched;
+    const hx = FX >> 1;
+    const hy = FY >> 1;
+    const hz = FZ >> 1;
+    const mx = FX - 1;
+    const my = FY - 1;
+    const mz = FZ - 1;
+
+    for (let k = 0; k < this.fineTouchedN; k++) count[touched[k]] = 0;
+    let tn = 0;
+    for (let i = 0, i3 = 0; i < n; i++, i3 += 3) {
+      let fx = Math.floor(pos[i3] * F_INV) + hx;
+      fx = fx < 0 ? 0 : fx > mx ? mx : fx;
+      let fy = Math.floor(pos[i3 + 1] * F_INV) + hy;
+      fy = fy < 0 ? 0 : fy > my ? my : fy;
+      let fz = Math.floor(pos[i3 + 2] * F_INV) + hz;
+      fz = fz < 0 ? 0 : fz > mz ? mz : fz;
+      const c = fx + fy * FX + fz * FXY;
+      cellOf[i] = c;
+      if (count[c]++ === 0) touched[tn++] = c;
+    }
+    let sum = 0;
+    for (let k = 0; k < tn; k++) {
+      const c = touched[k];
+      start[c] = sum;
+      sum += count[c];
+    }
+    for (let i = 0, i3 = 0; i < n; i++, i3 += 3) {
+      const s = start[cellOf[i]]++;
+      entries[s] = i;
+      fX[s] = pos[i3];
+      fY[s] = pos[i3 + 1];
+      fZ[s] = pos[i3 + 2];
+    }
+    for (let k = 0; k < tn; k++) {
+      const c = touched[k];
+      start[c] -= count[c];
+    }
+    this.fineTouchedN = tn;
+  }
+
+  /**
+   * All close-range pairwise pushes for the frame (into hpXArr/Y/Z).
+   * Walks only occupied fine cells (~1,300 vs 2,200×27 = 59,400 lookups),
+   * evaluates every pair once (self a<b + 13 forward neighbors), and handles
+   * the dominant 1×1 cell pair inline without method-call overhead.
+   */
+  private computeCollisions(): void {
+    const n = this.count;
+    const hpX = this.hpXArr;
+    const hpY = this.hpYArr;
+    const hpZ = this.hpZArr;
+    hpX.fill(0, 0, n);
+    hpY.fill(0, 0, n);
+    hpZ.fill(0, 0, n);
+    if (!(this.params.separation > 0)) return;
+
+    const fX = this.fineX;
+    const fY = this.fineY;
+    const fZ = this.fineZ;
+    const fineEntries = this.fineEntries;
+    const fineCount = this.fineCount;
+    const fineStart = this.fineStart;
+    const touched = this.fineTouched;
+    const tn = this.fineTouchedN;
+    const pushR2 = this.frPushR2;
+    const invPushR = this.frInvPushR;
+    const pairPush = GPU_TUNING.pairPush;
+    const fxMax = FX - 1;
+    const fyMax = FY - 1;
+    const fzMax = FZ - 1;
+
+    for (let t = 0; t < tn; t++) {
+      const c = touched[t];
+      const sA = fineStart[c];
+      const cntA = fineCount[c];
+      const eA = sA + cntA;
+      if (cntA > 1) {
+        for (let a = sA; a < eA - 1; a++) {
+          const ax = fX[a], ay = fY[a], az = fZ[a];
+          const ia = fineEntries[a];
+          let hax = hpX[ia], hay = hpY[ia], haz = hpZ[ia];
+          for (let b = a + 1; b < eA; b++) {
+            const dx = fX[b] - ax, dy = fY[b] - ay, dz = fZ[b] - az;
+            const d2 = dx * dx + dy * dy + dz * dz;
+            if (d2 >= pushR2) continue;
+            const d = Math.sqrt(d2);
+            const k = ((d > 1e-4 ? 1 / d : 1e4) - invPushR) * pairPush;
+            const px = dx * k, py = dy * k, pz = dz * k;
+            hax -= px; hay -= py; haz -= pz;
+            const ib = fineEntries[b];
+            hpX[ib] += px; hpY[ib] += py; hpZ[ib] += pz;
+          }
+          hpX[ia] = hax; hpY[ia] = hay; hpZ[ia] = haz;
+        }
+      }
+      const fz = (c / FXY) | 0;
+      const rem = c - fz * FXY;
+      const fy = (rem / FX) | 0;
+      const fx = rem - fy * FX;
+      const interior = fx > 0 && fx < fxMax && fy > 0 && fy < fyMax && fz < fzMax;
+      for (let m = 0; m < 13; m++) {
+        if (!interior) {
+          const nx = fx + FWD_OX[m], ny = fy + FWD_OY[m], nz = fz + FWD_OZ[m];
+          if (nx < 0 || nx >= FX || ny < 0 || ny >= FY || nz >= FZ) continue;
+        }
+        const c2 = c + FWD_DC[m];
+        const cntB = fineCount[c2];
+        if (cntB === 0) continue;
+        const sB = fineStart[c2];
+        if (cntA === 1 && cntB === 1) {
+          const dx = fX[sB] - fX[sA], dy = fY[sB] - fY[sA], dz = fZ[sB] - fZ[sA];
+          const d2 = dx * dx + dy * dy + dz * dz;
+          if (d2 < pushR2) {
+            const d = Math.sqrt(d2);
+            const k = ((d > 1e-4 ? 1 / d : 1e4) - invPushR) * pairPush;
+            const px = dx * k, py = dy * k, pz = dz * k;
+            const ia = fineEntries[sA], ib = fineEntries[sB];
+            hpX[ia] -= px; hpY[ia] -= py; hpZ[ia] -= pz;
+            hpX[ib] += px; hpY[ib] += py; hpZ[ib] += pz;
+          }
+        } else {
+          const eB = sB + cntB;
+          for (let a = sA; a < eA; a++) {
+            const ax = fX[a], ay = fY[a], az = fZ[a];
+            const ia = fineEntries[a];
+            let hax = hpX[ia], hay = hpY[ia], haz = hpZ[ia];
+            for (let b = sB; b < eB; b++) {
+              const dx = fX[b] - ax, dy = fY[b] - ay, dz = fZ[b] - az;
+              const d2 = dx * dx + dy * dy + dz * dz;
+              if (d2 >= pushR2) continue;
+              const d = Math.sqrt(d2);
+              const k = ((d > 1e-4 ? 1 / d : 1e4) - invPushR) * pairPush;
+              const px = dx * k, py = dy * k, pz = dz * k;
+              hax -= px; hay -= py; haz -= pz;
+              const ib = fineEntries[b];
+              hpX[ib] += px; hpY[ib] += py; hpZ[ib] += pz;
+            }
+            hpX[ia] = hax; hpY[ia] = hay; hpZ[ia] = haz;
+          }
+        }
+      }
+    }
   }
 
   /**
@@ -1406,13 +1636,17 @@ export class ParticleSystem extends SchoolDirector implements SwarmSystem {
     this.crowdTouchedN = tn;
 
     // Pass 1: nLocal into fade (as scratch, -1 = outside the grid) and the
-    // school's mean.
+    // school's mean. Separable 3-weight tent avoids 27 Math.abs + divisions/fish.
     let sum = 0;
     let inGrid = 0;
-    for (let i = 0; i < n; i++) {
-      const gx = pos[i * 3] * inv + hx;
-      const gy = pos[i * 3 + 1] * inv + hy;
-      const gz = pos[i * 3 + 2] * inv + hz;
+    const inv15 = 1 / 1.5;
+    const cxM1 = CX - 1;
+    const cyM1 = CY - 1;
+    const czM1 = CZ - 1;
+    for (let i = 0, i3 = 0; i < n; i++, i3 += 3) {
+      const gx = pos[i3] * inv + hx;
+      const gy = pos[i3 + 1] * inv + hy;
+      const gz = pos[i3 + 2] * inv + hz;
       const fx = Math.floor(gx);
       const fy = Math.floor(gy);
       const fz = Math.floor(gz);
@@ -1423,23 +1657,56 @@ export class ParticleSystem extends SchoolDirector implements SwarmSystem {
       const rx = gx - fx;
       const ry = gy - fy;
       const rz = gz - fz;
-      let wSum = 0;
+      const wx0 = (1 - rx) * inv15;
+      const wx1 = 1 - Math.abs(0.5 - rx) * inv15;
+      const wx2 = rx * inv15;
+      const wy0 = (1 - ry) * inv15;
+      const wy1 = 1 - Math.abs(0.5 - ry) * inv15;
+      const wy2 = ry * inv15;
+      const wz0 = (1 - rz) * inv15;
+      const wz1 = 1 - Math.abs(0.5 - rz) * inv15;
+      const wz2 = rz * inv15;
+
       let nSum = 0;
-      for (let oz = -1; oz <= 1; oz++) {
-        const cz = fz + oz;
-        if (cz < 0 || cz >= CZ) continue;
-        const wz = Math.max(0, 1 - Math.abs(oz + 0.5 - rz) / 1.5);
-        for (let oy = -1; oy <= 1; oy++) {
-          const cy = fy + oy;
-          if (cy < 0 || cy >= CY) continue;
-          const wzy = wz * Math.max(0, 1 - Math.abs(oy + 0.5 - ry) / 1.5);
-          const row = cy * CX + cz * CXY;
-          for (let ox = -1; ox <= 1; ox++) {
-            const cx = fx + ox;
-            if (cx < 0 || cx >= CX) continue;
-            const w = wzy * Math.max(0, 1 - Math.abs(ox + 0.5 - rx) / 1.5);
-            nSum += w * counts[cx + row];
-            wSum += w;
+      let wSum = 0;
+      if (fx > 0 && fx < cxM1 && fy > 0 && fy < cyM1 && fz > 0 && fz < czM1) {
+        wSum = (wx0 + wx1 + wx2) * (wy0 + wy1 + wy2) * (wz0 + wz1 + wz2);
+        const c0 = fx + fy * CX + fz * CXY;
+        const z0 = c0 - CXY;
+        const z2 = c0 + CXY;
+        nSum =
+          wz0 * (
+            wy0 * (wx0 * counts[z0 - CX - 1] + wx1 * counts[z0 - CX] + wx2 * counts[z0 - CX + 1]) +
+            wy1 * (wx0 * counts[z0 - 1] + wx1 * counts[z0] + wx2 * counts[z0 + 1]) +
+            wy2 * (wx0 * counts[z0 + CX - 1] + wx1 * counts[z0 + CX] + wx2 * counts[z0 + CX + 1])
+          ) +
+          wz1 * (
+            wy0 * (wx0 * counts[c0 - CX - 1] + wx1 * counts[c0 - CX] + wx2 * counts[c0 - CX + 1]) +
+            wy1 * (wx0 * counts[c0 - 1] + wx1 * counts[c0] + wx2 * counts[c0 + 1]) +
+            wy2 * (wx0 * counts[c0 + CX - 1] + wx1 * counts[c0 + CX] + wx2 * counts[c0 + CX + 1])
+          ) +
+          wz2 * (
+            wy0 * (wx0 * counts[z2 - CX - 1] + wx1 * counts[z2 - CX] + wx2 * counts[z2 - CX + 1]) +
+            wy1 * (wx0 * counts[z2 - 1] + wx1 * counts[z2] + wx2 * counts[z2 + 1]) +
+            wy2 * (wx0 * counts[z2 + CX - 1] + wx1 * counts[z2 + CX] + wx2 * counts[z2 + CX + 1])
+          );
+      } else {
+        for (let oz = -1; oz <= 1; oz++) {
+          const cz = fz + oz;
+          if (cz < 0 || cz >= CZ) continue;
+          const wz = oz < 0 ? wz0 : oz === 0 ? wz1 : wz2;
+          for (let oy = -1; oy <= 1; oy++) {
+            const cy = fy + oy;
+            if (cy < 0 || cy >= CY) continue;
+            const wzy = wz * (oy < 0 ? wy0 : oy === 0 ? wy1 : wy2);
+            const row = cy * CX + cz * CXY;
+            for (let ox = -1; ox <= 1; ox++) {
+              const cx = fx + ox;
+              if (cx < 0 || cx >= CX) continue;
+              const w = wzy * (ox < 0 ? wx0 : ox === 0 ? wx1 : wx2);
+              nSum += w * counts[cx + row];
+              wSum += w;
+            }
           }
         }
       }
@@ -1452,11 +1719,12 @@ export class ParticleSystem extends SchoolDirector implements SwarmSystem {
     const nRefNow = sum / Math.max(1, inGrid);
     this.nRef = this.nRef < 0 ? nRefNow : this.nRef + (nRefNow - this.nRef) * (1 - Math.exp(-dt / 0.5));
 
-    // Pass 2: the fade itself. Sparse fish are never boosted.
+    // Pass 2: the fade itself. Sparse fish (nLocal <= nRef) stay 1 without pow().
     const k = 0.8 * dim;
     const nRef = this.nRef;
     for (let i = 0; i < n; i++) {
-      fade[i] = fade[i] < 0 ? 1 : Math.pow(Math.min(1, nRef / Math.max(fade[i], 1)), k);
+      const nl = fade[i];
+      fade[i] = nl <= nRef || nl <= 1 ? 1 : Math.pow(nRef / nl, k);
     }
     this.markLive(attr);
   }
@@ -1484,12 +1752,14 @@ export class ParticleSystem extends SchoolDirector implements SwarmSystem {
   // read inside it.
   private frDt = 0;
   private frT = 0;
-  private frPerception = 0;
   private frPerception2 = 0;
   private frSepR = 0;
-  private frArriveR = 0;
-  private frPushR = 0;
+  private frInvSepR = 0;
+  private frInvArriveR = 0;
   private frPushR2 = 0;
+  private frInvPushR = 0;
+  private frSepClamp = 0;
+  private frSwim = 0;
   private frInvCell = 0;
   private frDragF = 0;
   private frEnergyDecay = 0;
@@ -1497,12 +1767,29 @@ export class ParticleSystem extends SchoolDirector implements SwarmSystem {
   private frFearSpreadDt = 0;
   private frGlowK = 0;
   private frBreatheR = 0;
+  private frBreatheR2 = 0;
   private frFarR = 0;
-  /** Flow-field wave numbers and phase. */
+  /** Flow-field wave numbers, phase and precomputed jitter frame trig. */
   private frKx = 0;
   private frKy = 0;
   private frKz = 0;
   private frFt = 0;
+  private frFt07 = 0;
+  private frFt11 = 0;
+  private frFt06 = 0;
+  private frFt08 = 0;
+  private frFt05 = 0;
+  private frFlowS = 0;
+  private frFlowSZ = 0;
+  private frSwirl = 0;
+  private frJitXY = 0;
+  private frJitZ = 0;
+  private frSinT1 = 0;
+  private frCosT1 = 0;
+  private frSinT2 = 0;
+  private frCosT2 = 0;
+  private frSinT3 = 0;
+  private frCosT3 = 0;
   private frMaxSpeedBase = 0;
   private frMouseR = 0;
   private frSplashBoost = 0;
@@ -1538,14 +1825,22 @@ export class ParticleSystem extends SchoolDirector implements SwarmSystem {
   private frHeadX = 0;
   private frHeadY = 0;
   private frHeadZ = 0;
-  private frDirAlign = 0;
-  private frDirCoh = 0;
+  private frCohBase = 0;
+  private frAlnBase = 0;
+  private frRegroup08 = 0;
+  private frRefractory = 0;
+  private frGaitOn = 0;
+  private frDtGait = 0;
+  private frGaitBase = 0;
+  private frGaitDir = 0;
+  private frHerdScale = 0;
+  private frInvHerdRef = 0;
+  private frHerdRun = 0;
+  private frHerdBoost = 0;
   private frDirSpeed = 0;
   private frDriveW = 0;
-  private frGaitRate = 0;
   private frMillF = 0;
   private frSepW = 0;
-  private frHerdGain = 0;
   private frReCenterX = 0;
   private frReCenterY = 0;
   private frReCenterZ = 0;
@@ -1564,8 +1859,6 @@ export class ParticleSystem extends SchoolDirector implements SwarmSystem {
   private frOldHX = 0;
   private frOldHY = 0;
   private frOldHZ = 0;
-  /** Seeds this frame's neighbor sampling order. */
-  private frFrameHash = 0;
 
   // School-wide sums over the fish loop.
   private sumCX = 0;
@@ -1584,6 +1877,7 @@ export class ParticleSystem extends SchoolDirector implements SwarmSystem {
   private curVX = 0;
   private curVY = 0;
   private curVZ = 0;
+  private curSpd = 0;
   /** Mode at the start of the step (the step may switch this.mode[i]). */
   private curMode = 0;
   private curSocial = 0;
@@ -1655,7 +1949,8 @@ export class ParticleSystem extends SchoolDirector implements SwarmSystem {
     this.spontaneousEvents();
 
     // Fresh sampling order every frame, so no subset is favored over time.
-    this.frFrameHash = pcg(Math.imul(this.frameNo, 2654435761) >>> 0);
+    const frameHash = pcg32(Math.imul(this.frameNo, 2654435761));
+    this.poolRng = (frameHash ^ 0x9e3779b9) | 1;
 
     this.sumCX = 0;
     this.sumCY = 0;
@@ -1664,26 +1959,47 @@ export class ParticleSystem extends SchoolDirector implements SwarmSystem {
     this.sumSpread = 0;
     this.sumFear = 0;
 
-    const n = this.count;
-    for (let i = 0; i < n; i++) {
-      this.loadFish(i);
-      this.accumulateNeighbors(this.sampleNeighbors(i));
-      this.collide(i, this.curX, this.curY, this.curZ, this.posPrev, this.frPushR, this.frPushR2);
-      this.exciteMedium(i);
-      this.fearAndThreat(i);
-      this.steerSeparation(i);
-      this.steerCohesionAlignment();
-      this.schoolWill();
-      this.ambientFlow();
-      this.sheetPull();
-      this.modeBehavior(i);
-      this.pointerEscape(i);
-      this.regroup();
-      this.bubblePulse(i);
-      this.gaitStep(i);
-      this.integrate(i);
-      this.shearGlow(i);
-      this.flashBookkeeping(i);
+    // Step fish in coarse-cell order so all fish in a cell share one L1-resident
+    // shuffled 27-cell neighborhood pool. Every neighbor read uses *Prev arrays,
+    // so traversal order has zero effect on the physics.
+    const touched = this.gridTouched;
+    const tn = this.gridTouchedN;
+    const gridCount = this.gridCount;
+    const gridStart = this.gridStart;
+    const gridEntries = this.gridEntries;
+    const refract = this.refract;
+    const energy = this.energy;
+    const pointerOn = this.frPointerOn === 1;
+
+    for (let k = 0; k < tn; k++) {
+      const c = touched[k];
+      const cntC = gridCount[c];
+      this.buildCellPool(c, cntC);
+      const poolN = this.poolN;
+      const lim = this.poolLim;
+      const randomOff = cntC > 1 && poolN > MAX_NEIGHBORS;
+      const sC = gridStart[c];
+      const eC = sC + cntC;
+      for (let e = sC; e < eC; e++) {
+        const i = gridEntries[e];
+        this.loadFish(i);
+        const off = randomOff ? Math.imul(pcg32(i ^ frameHash) >>> 16, poolN) >>> 16 : 0;
+        this.sampleAndAccumulate(i, off, lim);
+        if (refract[i] > 0) refract[i] -= dt;
+        if (this.nbContagion > 0) this.exciteMedium(i);
+        this.fearAndThreat(i);
+        this.steerSeparation(i);
+        this.steerCohesionAlignment();
+        this.ambientAndDrive(i);
+        this.modeBehavior(i);
+        if (pointerOn) this.pointerEscape(i);
+        if (this.curFear > 0.02 && this.curThreatNear === 0 && this.curInFlight === 0) {
+          this.regroup();
+        }
+        if (energy[i] > 0.12) this.bubblePulse(i);
+        this.gaitStep(i);
+        this.integrateAndBookkeep(i);
+      }
     }
 
     this.endFrame();
@@ -1698,14 +2014,17 @@ export class ParticleSystem extends SchoolDirector implements SwarmSystem {
     const t = this.frT;
 
     const perception = Math.max(0.5, P.perception);
-    this.frPerception = perception;
     this.frPerception2 = perception * perception;
     const sepR = perception * TUNING.separationRatio;
     this.frSepR = sepR;
-    this.frArriveR = perception * TUNING.arriveRatio;
+    this.frInvSepR = 1 / sepR;
+    const arriveR = perception * TUNING.arriveRatio;
+    this.frInvArriveR = 1 / arriveR;
     const pushR = Math.min(sepR * GPU_TUNING.pairPushRange, GPU_TUNING.fineCellSize);
-    this.frPushR = pushR;
     this.frPushR2 = pushR * pushR;
+    this.frInvPushR = 1 / pushR;
+    this.frSepClamp = Math.min(1, P.separation);
+    this.frSwim = P.swim ? 1 : 0;
     this.frInvCell = 1 / perception;
     this.frDragF = Math.exp(-P.drag * dt);
     this.frEnergyDecay = Math.exp(-P.flashDecay * dt);
@@ -1714,11 +2033,31 @@ export class ParticleSystem extends SchoolDirector implements SwarmSystem {
     this.frGlowK = Math.min(1, dt * 5);
     const breatheR = P.containRadius * (1 + P.breathe * Math.sin(t * 0.45));
     this.frBreatheR = breatheR;
+    this.frBreatheR2 = breatheR * breatheR;
     this.frFarR = breatheR * 2.1;
     this.frKx = P.flowScale;
     this.frKy = P.flowScale * 1.33;
     this.frKz = P.flowScale * 0.77;
-    this.frFt = t * 0.6;
+    const ft = t * 0.6;
+    this.frFt = ft;
+    this.frFt07 = ft * 0.7;
+    this.frFt11 = ft * 1.1;
+    this.frFt06 = ft * 0.6;
+    this.frFt08 = ft * 0.8;
+    this.frFt05 = ft * 0.5;
+    this.frFlowS = P.flowStrength;
+    this.frFlowSZ = P.flowStrength * 0.6;
+    this.frSwirl = P.swirl;
+    this.frJitXY = P.jitter * 1.2;
+    this.frJitZ = P.jitter * 0.8;
+    if (P.jitter > 0) {
+      const t1 = t * 1.9;
+      const t2 = t * 1.6;
+      const t3 = t * 2.2;
+      this.frSinT1 = Math.sin(t1); this.frCosT1 = Math.cos(t1);
+      this.frSinT2 = Math.sin(t2); this.frCosT2 = Math.cos(t2);
+      this.frSinT3 = Math.sin(t3); this.frCosT3 = Math.cos(t3);
+    }
     this.frMaxSpeedBase = P.maxSpeed;
     this.frMouseR = P.mouseRadius;
     this.frPointerOn = this.pointerActive ? 1 : 0;
@@ -1876,16 +2215,26 @@ export class ParticleSystem extends SchoolDirector implements SwarmSystem {
     this.frHeadX = this.headX;
     this.frHeadY = this.headY;
     this.frHeadZ = this.headZ;
-    this.frDirAlign = this.dirAlign;
-    this.frDirCoh = this.dirCoh;
+    this.frCohBase = P.cohesion * this.dirCoh;
+    this.frAlnBase = P.alignment * this.dirAlign;
+    this.frRegroup08 = P.regroup * 0.8;
+    this.frRefractory = P.refractory;
     const dirSpeed = this.dirSpeed;
     this.frDirSpeed = dirSpeed;
     this.frDriveW = P.schoolDrive * this.dirDrive;
-    this.frGaitRate = 0.55 + dirSpeed * 1.3;
+    const gaitRate = 0.55 + dirSpeed * 1.3;
+    this.frGaitOn = P.gait > 0.01 ? 1 : 0;
+    this.frDtGait = this.frDt * gaitRate;
+    this.frGaitBase = P.gait * this.frMaxSpeedBase * 0.34;
+    this.frGaitDir = 0.4 + dirSpeed * 0.9;
     this.frMillF = (P.mill + this.dirMill) * 2.6;
     // The director's separation gain: 1 except the release pop.
     this.frSepW = P.separation * this.dirSep;
-    this.frHerdGain = this.dirHerd;
+    const herdGain = this.dirHerd;
+    this.frHerdScale = this.frHerd * herdGain * 12;
+    this.frInvHerdRef = 1 / Math.max(1, P.containRadius * 0.8);
+    this.frHerdRun = this.frShape * smoothstep(0.3, 0.85, dirSpeed);
+    this.frHerdBoost = 0.5 * this.frHerd * (herdGain - 1);
 
     // Group-level recentering: gentle, the cruise dynamics do the framing.
     this.frReCenterX = (this.frRoamX - this.centroidX) * 0.22;
@@ -1921,13 +2270,14 @@ export class ParticleSystem extends SchoolDirector implements SwarmSystem {
     this.frOldHZ = this.turnOldZ;
   }
 
-  /** Rebuild the neighbor grid and snapshot last frame's state. */
+  /** Rebuild the neighbor grid, compute pairwise collisions, and snapshot state. */
   private snapshotFrame(): void {
     const n = this.count;
     this.buildGrid(this.frInvCell);
+    this.computeCollisions();
     // Snapshot before this frame's ignitions, so a seed lights its
-    // neighbors next frame, as on the GPU.
-    this.posPrev.set(this.pos.subarray(0, n * 3));
+    // neighbors next frame, as on the GPU. (Positions are already copied into
+    // coarseX/Y/Z and fineX/Y/Z by buildGrid.)
     this.velPrev.set(this.vel.subarray(0, n * 3));
     this.energyPrev.set(this.energy.subarray(0, n));
     this.fearPrev.set(this.fear.subarray(0, n));
@@ -1971,35 +2321,43 @@ export class ParticleSystem extends SchoolDirector implements SwarmSystem {
     const x = pos[i3];
     const y = pos[i3 + 1];
     const z = pos[i3 + 2];
+    const vx = vel[i3];
+    const vy = vel[i3 + 1];
+    const vz = vel[i3 + 2];
     this.curX = x;
     this.curY = y;
     this.curZ = z;
-    this.curVX = vel[i3];
-    this.curVY = vel[i3 + 1];
-    this.curVZ = vel[i3 + 2];
+    this.curVX = vx;
+    this.curVY = vy;
+    this.curVZ = vz;
+    this.curSpd = Math.sqrt(vx * vx + vy * vy + vz * vz);
     this.curMode = this.mode[i];
     this.curSocial = this.social[i];
     this.curSpdF = this.speedFactor[i];
     this.curSeed = this.seeds[i];
 
     let mhX = this.frHeadX, mhY = this.frHeadY, mhZ = this.frHeadZ;
-    if (this.curMode === FLOCK && !this.params.swim) this.modeTimer[i] = 0;
-    if (this.params.swim && this.curMode === FLOCK && this.modeTimer[i] > 0) {
-      const remaining = Math.max(0, this.modeTimer[i] - this.frDt);
-      this.modeTimer[i] = remaining;
-      const t = 1 - smoothstep(0, GPU_TUNING.turnArcSeconds, remaining);
-      const c = Math.cos(t * this.arc), s = Math.sin(t * this.arc);
-      mhX = this.frOldHX * c - this.frOldHY * s;
-      mhY = this.frOldHY * c + this.frOldHX * s;
-      mhZ = this.frOldHZ + (mhZ - this.frOldHZ) * t;
-      const len = Math.sqrt(mhX * mhX + mhY * mhY + mhZ * mhZ) || 1;
-      mhX /= len; mhY /= len; mhZ /= len;
-    } else if (this.frTurnOn === 1) {
-      const ddx = x - this.frTcx;
-      const ddy = y - this.frTcy;
-      const ddz = z - this.frTcz;
-      if (ddx * ddx + ddy * ddy + ddz * ddz > this.frTurnR2) {
-        mhX = this.frOldHX; mhY = this.frOldHY; mhZ = this.frOldHZ;
+    if (this.frSwim === 1) {
+      if (this.curMode === FLOCK && this.modeTimer[i] > 0) {
+        const remaining = Math.max(0, this.modeTimer[i] - this.frDt);
+        this.modeTimer[i] = remaining;
+        const t = 1 - smoothstep(0, GPU_TUNING.turnArcSeconds, remaining);
+        const c = Math.cos(t * this.arc), s = Math.sin(t * this.arc);
+        mhX = this.frOldHX * c - this.frOldHY * s;
+        mhY = this.frOldHY * c + this.frOldHX * s;
+        mhZ = this.frOldHZ + (mhZ - this.frOldHZ) * t;
+        const len = Math.sqrt(mhX * mhX + mhY * mhY + mhZ * mhZ) || 1;
+        mhX /= len; mhY /= len; mhZ /= len;
+      }
+    } else {
+      if (this.curMode === FLOCK) this.modeTimer[i] = 0;
+      if (this.frTurnOn === 1) {
+        const ddx = x - this.frTcx;
+        const ddy = y - this.frTcy;
+        const ddz = z - this.frTcz;
+        if (ddx * ddx + ddy * ddy + ddz * ddz > this.frTurnR2) {
+          mhX = this.frOldHX; mhY = this.frOldHY; mhZ = this.frOldHZ;
+        }
       }
     }
     this.curMhX = mhX;
@@ -2008,158 +2366,127 @@ export class ParticleSystem extends SchoolDirector implements SwarmSystem {
   }
 
   /**
-   * Neighbor pass, part 1: sample fish i's neighbors into nbJ. Returns
-   * how many were accepted (at most MAX_NEIGHBORS).
+   * Neighbor pass: scan up to `lim` entries from the cell's L1-resident
+   * shuffled 27-cell pool starting at `off`, stopping at MAX_NEIGHBORS
+   * in-range accepts and accumulating boids + contagion + maxFear in registers.
+   * 2-wide unrolled distance checks hide FP latency on modern OoO cores.
    */
-  private sampleNeighbors(i: number): number {
+  private sampleAndAccumulate(i: number, off: number, lim: number): void {
     const x = this.curX;
     const y = this.curY;
     const z = this.curZ;
-    const invCell = this.frInvCell;
-    const perception2 = this.frPerception2;
-    const posPrev = this.posPrev;
-    const gridCount = this.gridCount;
-
-    const cx = ParticleSystem.cellCoord(x, invCell);
-    const cy = ParticleSystem.cellCoord(y, invCell);
-    const cz = ParticleSystem.cellCoord(z, invCell);
-
-    // Stratified fair sample (the GPU kernel's scheme, see wgsl-sim.ts):
-    // v3 took the first 16 in fixed cell order, so the sample averaged
-    // over cells, not fish. That makes cohesion/alignment depend on where
-    // a fish sits inside its cell, a static force with the grid pitch
-    // that banded the school along the grid planes. Each cell gets a
-    // candidate quota proportional to its population (dithered so the
-    // expectation is exact) from a hashed in-cell start, so the candidates
-    // are a uniform sample of the 27-cell block.
-    // No own-cell priority: any position-quantized bias compounds.
-    let total = 0;
-    for (let oi = 0; oi < 27; oi++) {
-      const gx = cx + OFF_X[oi];
-      const gy = cy + OFF_Y[oi];
-      const gz = cz + OFF_Z[oi];
-      if (gx < 0 || gx >= D || gy < 0 || gy >= D || gz < 0 || gz >= D) {
-        nbCell[oi] = -1;
-        continue;
-      }
-      const cell = gx + gy * D + gz * D2;
-      nbCell[oi] = cell;
-      total += gridCount[cell];
-    }
-    // Unlike the GPU kernel, every candidate is examined and the 16
-    // accepts are a reservoir sample of all in-range ones. In a flattened
-    // school (olle-work's sheet, ~33 of 96 candidates in range) the cap
-    // binds about halfway, and stopping there kept the first cells of the
-    // walk: still ±5% banding. Hashes are masked to 30 bits so V8 keeps `%` in
-    // integer registers (a full u32 is a double and `%` becomes fmod).
-    let inRange = 0;
-    if (total > 0) {
-      const candScale = SAMPLE_CAND / total;
-      let rs = pcg((i ^ this.frFrameHash) >>> 0);
-      for (let oi = 0; oi < 27; oi++) {
-        const cell = nbCell[oi];
-        if (cell < 0) continue;
-        const cnt = gridCount[cell];
-        if (cnt === 0) continue;
-        const h = pcg((rs ^ cell) >>> 0);
-        const dither = (pcg(h) >>> 8) * (1 / 16777216);
-        const quota = Math.min(cnt, Math.floor(cnt * candScale + dither));
-        const start = this.gridStart[cell];
-        const off = (h & 0x3fffffff) % cnt;
-        for (let e = 0; e < quota; e++) {
-          const oe = off + e;
-          const j = this.gridEntries[start + (oe < cnt ? oe : oe - cnt)];
-          if (j === i) continue;
-          const j3 = j * 3;
-          const dx = posPrev[j3] - x;
-          const dy = posPrev[j3 + 1] - y;
-          const dz = posPrev[j3 + 2] - z;
-          if (dx * dx + dy * dy + dz * dz > perception2) continue;
-          if (inRange < MAX_NEIGHBORS) {
-            nbJ[inRange] = j;
-          } else {
-            rs = pcg(rs);
-            const slot = (rs & 0x3fffffff) % (inRange + 1);
-            if (slot < MAX_NEIGHBORS) nbJ[slot] = j;
-          }
-          inRange++;
-        }
-      }
-    }
-    return inRange < MAX_NEIGHBORS ? inRange : MAX_NEIGHBORS;
-  }
-
-  /**
-   * Neighbor pass, part 2: boids accumulators + contagion pressure over
-   * the first `accepted` fish in nbJ (into the nb* fields).
-   */
-  private accumulateNeighbors(accepted: number): void {
-    const x = this.curX;
-    const y = this.curY;
-    const z = this.curZ;
+    const p2 = this.frPerception2;
     const sepR = this.frSepR;
-    const perception = this.frPerception;
-    const posPrev = this.posPrev;
+    const invSepR = this.frInvSepR;
+    const invPerc = this.frInvCell;
+    const invPerc65 = 0.65 * invPerc;
+    const pX = this.poolX;
+    const pY = this.poolY;
+    const pZ = this.poolZ;
+    const pJ = this.poolJ;
     const velPrev = this.velPrev;
     const energyPrev = this.energyPrev;
     const fearPrev = this.fearPrev;
+    const swim = this.frSwim === 1;
+    const invSpd08 = 0.8 / (this.curSpd > 0.8 ? this.curSpd : 0.8);
+    const vxS = this.curVX * invSpd08;
+    const vyS = this.curVY * invSpd08;
+    const vzS = this.curVZ * invSpd08;
 
     let sepX = 0, sepY = 0, sepZ = 0;
     let cohX = 0, cohY = 0, cohZ = 0;
     let alnX = 0, alnY = 0, alnZ = 0;
     let alnWeight = 0;
-    const swim = this.params.swim;
-    const vx = this.curVX, vy = this.curVY, vz = this.curVZ;
-    const speed = Math.max(0.8, Math.sqrt(vx * vx + vy * vy + vz * vz));
     let found = 0;
     let contagion = 0;
-    let bestJ = -1; // strongest glowing neighbor — its cascade is inherited
+    let bestJ = -1;
     let bestW = 0;
     let maxFear = 0;
 
-    for (let k = 0; k < accepted; k++) {
-      const j = nbJ[k];
-      const j3 = j * 3;
-      const dx = posPrev[j3] - x;
-      const dy = posPrev[j3 + 1] - y;
-      const dz = posPrev[j3 + 2] - z;
-      const d = Math.sqrt(dx * dx + dy * dy + dz * dz) || 1e-4;
-      if (d < sepR) {
-        const w = 1 - d / sepR;
-        const inv = (w * w) / d;
-        sepX -= dx * inv;
-        sepY -= dy * inv;
-        sepZ -= dz * inv;
-      }
-      cohX += posPrev[j3];
-      cohY += posPrev[j3 + 1];
-      cohZ += posPrev[j3 + 2];
-      // Only alignment favors nearby fish ahead. Keep separation,
-      // cohesion, fear and the flash cascade sensitive on all sides.
-      const attention = swim
-        ? (1 + 0.8 * (vx * dx + vy * dy + vz * dz) / (speed * d)) * (1 - 0.65 * d / perception)
-        : 1;
-      alnX += velPrev[j3] * attention;
-      alnY += velPrev[j3 + 1] * attention;
-      alnZ += velPrev[j3 + 2] * attention;
-      alnWeight += attention;
-      found++;
-
-      if (energyPrev[j] > TUNING.contagiousAbove) {
-        // Weighted by the source's remaining heat, as on the GPU: the
-        // radial kick flies a lit fish a perception radius while it is
-        // still contagious, and at full weight those spark carriers keep
-        // re-seeding the burn so cascades never die.
-        const srcHeat =
-          (energyPrev[j] - TUNING.contagiousAbove) / (1 - TUNING.contagiousAbove);
-        const w = (1 - d / perception) * srcHeat;
-        contagion += w;
-        if (w > bestW) {
-          bestW = w;
-          bestJ = j;
+    let s = off;
+    const pEnd = off + lim;
+    const pEnd2 = pEnd - 1;
+    for (; s < pEnd2; s += 2) {
+      const dx0 = pX[s] - x, dy0 = pY[s] - y, dz0 = pZ[s] - z;
+      const d20 = dx0 * dx0 + dy0 * dy0 + dz0 * dz0;
+      const dx1 = pX[s + 1] - x, dy1 = pY[s + 1] - y, dz1 = pZ[s + 1] - z;
+      const d21 = dx1 * dx1 + dy1 * dy1 + dz1 * dz1;
+      if (d20 <= p2 && (d20 > 0 || pJ[s] !== i)) {
+        const j = pJ[s];
+        const d = Math.sqrt(d20) || 1e-4;
+        const invD = 1 / d;
+        if (d < sepR) {
+          const w = 1 - d * invSepR;
+          const inv = w * w * invD;
+          sepX -= dx0 * inv; sepY -= dy0 * inv; sepZ -= dz0 * inv;
         }
+        cohX += dx0; cohY += dy0; cohZ += dz0;
+        const att = swim ? (1 + (vxS * dx0 + vyS * dy0 + vzS * dz0) * invD) * (1 - d * invPerc65) : 1;
+        const j3 = j * 3;
+        alnX += velPrev[j3] * att; alnY += velPrev[j3 + 1] * att; alnZ += velPrev[j3 + 2] * att;
+        alnWeight += att;
+        const ej = energyPrev[j];
+        if (ej > TUNING.contagiousAbove) {
+          const w = (1 - d * invPerc) * (ej - TUNING.contagiousAbove) * INV_CONTAG_SPAN;
+          contagion += w;
+          if (w > bestW) { bestW = w; bestJ = j; }
+        }
+        const fj = fearPrev[j];
+        if (fj > maxFear) maxFear = fj;
+        if (++found === MAX_NEIGHBORS) break;
       }
-      if (fearPrev[j] > maxFear) maxFear = fearPrev[j];
+      if (d21 <= p2 && (d21 > 0 || pJ[s + 1] !== i)) {
+        const j = pJ[s + 1];
+        const d = Math.sqrt(d21) || 1e-4;
+        const invD = 1 / d;
+        if (d < sepR) {
+          const w = 1 - d * invSepR;
+          const inv = w * w * invD;
+          sepX -= dx1 * inv; sepY -= dy1 * inv; sepZ -= dz1 * inv;
+        }
+        cohX += dx1; cohY += dy1; cohZ += dz1;
+        const att = swim ? (1 + (vxS * dx1 + vyS * dy1 + vzS * dz1) * invD) * (1 - d * invPerc65) : 1;
+        const j3 = j * 3;
+        alnX += velPrev[j3] * att; alnY += velPrev[j3 + 1] * att; alnZ += velPrev[j3 + 2] * att;
+        alnWeight += att;
+        const ej = energyPrev[j];
+        if (ej > TUNING.contagiousAbove) {
+          const w = (1 - d * invPerc) * (ej - TUNING.contagiousAbove) * INV_CONTAG_SPAN;
+          contagion += w;
+          if (w > bestW) { bestW = w; bestJ = j; }
+        }
+        const fj = fearPrev[j];
+        if (fj > maxFear) maxFear = fj;
+        if (++found === MAX_NEIGHBORS) break;
+      }
+    }
+    if (s < pEnd && found < MAX_NEIGHBORS) {
+      const dx0 = pX[s] - x, dy0 = pY[s] - y, dz0 = pZ[s] - z;
+      const d20 = dx0 * dx0 + dy0 * dy0 + dz0 * dz0;
+      if (d20 <= p2 && (d20 > 0 || pJ[s] !== i)) {
+        const j = pJ[s];
+        const d = Math.sqrt(d20) || 1e-4;
+        const invD = 1 / d;
+        if (d < sepR) {
+          const w = 1 - d * invSepR;
+          const inv = w * w * invD;
+          sepX -= dx0 * inv; sepY -= dy0 * inv; sepZ -= dz0 * inv;
+        }
+        cohX += dx0; cohY += dy0; cohZ += dz0;
+        const att = swim ? (1 + (vxS * dx0 + vyS * dy0 + vzS * dz0) * invD) * (1 - d * invPerc65) : 1;
+        const j3 = j * 3;
+        alnX += velPrev[j3] * att; alnY += velPrev[j3 + 1] * att; alnZ += velPrev[j3 + 2] * att;
+        alnWeight += att;
+        const ej = energyPrev[j];
+        if (ej > TUNING.contagiousAbove) {
+          const w = (1 - d * invPerc) * (ej - TUNING.contagiousAbove) * INV_CONTAG_SPAN;
+          contagion += w;
+          if (w > bestW) { bestW = w; bestJ = j; }
+        }
+        const fj = fearPrev[j];
+        if (fj > maxFear) maxFear = fj;
+        found++;
+      }
     }
 
     this.nbSepX = sepX;
@@ -2178,17 +2505,14 @@ export class ParticleSystem extends SchoolDirector implements SwarmSystem {
     this.nbMaxFear = maxFear;
   }
 
-  /** Excitable medium: catch fire from glowing neighbors. */
+  /** Excitable medium: catch fire from glowing neighbors (refract ticked in update()). */
   private exciteMedium(i: number): void {
-    const refract = this.refract;
-    if (refract[i] > 0) refract[i] -= this.frDt;
     const contagion = this.nbContagion;
     const bestJ = this.nbBestJ;
     if (
-      contagion > 0 &&
       bestJ >= 0 &&
       this.fired[i] === 0 &&
-      refract[i] <= 0 &&
+      this.refract[i] <= 0 &&
       this.energy[i] < TUNING.contagiousAbove
     ) {
       const p = 1 - Math.exp(
@@ -2208,9 +2532,13 @@ export class ParticleSystem extends SchoolDirector implements SwarmSystem {
         // overwrite it at integration (v3 lost every contagion kick that
         // way).
         const i3 = i * 3;
-        this.curVX = this.vel[i3];
-        this.curVY = this.vel[i3 + 1];
-        this.curVZ = this.vel[i3 + 2];
+        const nvx = this.vel[i3];
+        const nvy = this.vel[i3 + 1];
+        const nvz = this.vel[i3 + 2];
+        this.curVX = nvx;
+        this.curVY = nvy;
+        this.curVZ = nvz;
+        this.curSpd = Math.sqrt(nvx * nvx + nvy * nvy + nvz * nvz);
       }
     }
   }
@@ -2221,12 +2549,21 @@ export class ParticleSystem extends SchoolDirector implements SwarmSystem {
    */
   private fearAndThreat(i: number): void {
     const fear = this.fear;
+    const pointerOn = this.frPointerOn === 1;
+    const maxFear = this.nbMaxFear;
+    const prevFear = fear[i];
+    if (!pointerOn && maxFear === 0 && prevFear === 0) {
+      this.curFear = 0;
+      this.curThreatNear = 0;
+      this.curPredFall = 0;
+      this.curInFlight = 0;
+      return;
+    }
     const x = this.curX;
     const y = this.curY;
     const z = this.curZ;
 
-    const maxFear = this.nbMaxFear;
-    let fearI = fear[i] * this.frFearDecayF;
+    let fearI = prevFear * this.frFearDecayF;
     if (maxFear * TUNING.fearSpreadCeiling > fearI) {
       fearI += (maxFear * TUNING.fearSpreadCeiling - fearI) * this.frFearSpreadDt;
     }
@@ -2237,7 +2574,6 @@ export class ParticleSystem extends SchoolDirector implements SwarmSystem {
     // (needed before steering: fear means scatter while the threat is
     // close, regroup once it's gone). uNorm is "how deep into the danger
     // zone" (1 = its edge).
-    const pointerOn = this.frPointerOn === 1;
     let pdx = 0, pdy = 0, pdz = 0, pd = 1e9, uNorm = 1e9;
     if (pointerOn) {
       pdx = x - this.frTpx;
@@ -2252,7 +2588,7 @@ export class ParticleSystem extends SchoolDirector implements SwarmSystem {
       const vx = this.curVX;
       const vy = this.curVY;
       const vz = this.curVZ;
-      const spd0 = Math.sqrt(vx * vx + vy * vy + vz * vz);
+      const spd0 = this.curSpd;
       const toward =
         spd0 > 0.2 ? Math.max(0, -(vx * pdx + vy * pdy + vz * pdz) / (spd0 * pd)) : 0;
       uNorm = pd / (this.frMouseR * (0.75 + 0.5 * this.curSeed) * (1 + 0.6 * toward));
@@ -2297,7 +2633,6 @@ export class ParticleSystem extends SchoolDirector implements SwarmSystem {
    * collision pushout. Starts the steering sum.
    */
   private steerSeparation(i: number): void {
-    const P = this.params;
     const energy = this.energy;
     const fearI = this.curFear;
     let ax = 0, ay = 0, az = 0;
@@ -2319,33 +2654,30 @@ export class ParticleSystem extends SchoolDirector implements SwarmSystem {
       const sepX = this.nbSepX;
       const sepY = this.nbSepY;
       const sepZ = this.nbSepZ;
-      const sl = Math.sqrt(sepX * sepX + sepY * sepY + sepZ * sepZ);
-      if (sl > 1e-5) {
+      const sl2 = sepX * sepX + sepY * sepY + sepZ * sepZ;
+      if (sl2 > 1e-10) {
+        const invSl = maxSpeed / Math.sqrt(sl2);
         const sepW = this.frSepW;
-        let sx = (sepX / sl) * maxSpeed - this.curVX;
-        let sy = (sepY / sl) * maxSpeed - this.curVY;
-        let sz = (sepZ / sl) * maxSpeed - this.curVZ;
-        const sm = Math.sqrt(sx * sx + sy * sy + sz * sz);
-        if (sm > MAX_FORCE) {
-          const f = MAX_FORCE / sm;
+        let sx = sepX * invSl - this.curVX;
+        let sy = sepY * invSl - this.curVY;
+        let sz = sepZ * invSl - this.curVZ;
+        const sm2 = sx * sx + sy * sy + sz * sz;
+        if (sm2 > MAX_FORCE2) {
+          const f = MAX_FORCE / Math.sqrt(sm2);
           sx *= f; sy *= f; sz *= f;
         }
-        ax += sx * sepW * relaxMul;
-        ay += sy * sepW * relaxMul;
-        az += sz * sepW * relaxMul;
+        const swr = sepW * relaxMul;
+        ax += sx * swr;
+        ay += sy * swr;
+        az += sz * swr;
       }
 
-      // Collision pushout: obeys the inburst relax (bubbles must
-      // condense) and the user's separation slider, not the release pop.
-      // Fear damps it and a near threat disables it: threatened schools
-      // pack tighter, and shoves at the cleared column's wall would pump
-      // fish into it. Integrated beside the steering sum, because
-      // dodging a neighbor is not agitation and must not trip the glow.
-      if (this.curThreatNear === 0) {
-        const k = Math.min(1, P.separation) * relaxMul * (1 - fearI);
-        pkX = this.hpX * k;
-        pkY = this.hpY * k;
-        pkZ = this.hpZ * k;
+      // Collision pushout: precomputed pairwise in computeCollisions().
+      if (this.curThreatNear === 0 && this.frSepClamp > 0) {
+        const k = this.frSepClamp * relaxMul * (1 - fearI);
+        pkX = this.hpXArr[i] * k;
+        pkY = this.hpYArr[i] * k;
+        pkZ = this.hpZArr[i] * k;
       }
     }
 
@@ -2362,7 +2694,6 @@ export class ParticleSystem extends SchoolDirector implements SwarmSystem {
   private steerCohesionAlignment(): void {
     const found = this.nbFound;
     if (!(found > 0)) return;
-    const P = this.params;
     const m = this.curMode;
     const social = this.curSocial;
     const fearI = this.curFear;
@@ -2377,42 +2708,43 @@ export class ParticleSystem extends SchoolDirector implements SwarmSystem {
     // neighbors are each other, so they can still leave it.
     if (m === FLOCK || m === WANDER) {
       const shape = this.frShape;
-      // Cohesion — steer toward local center of mass, with "arrival"
-      // damping so particles already inside the cluster relax instead
-      // of endlessly compressing it.
-      let tx = this.nbCohX / found - this.curX;
-      let ty = this.nbCohY / found - this.curY;
+      // Cohesion — nbCohX/Y/Z hold summed relative offsets (dx, dy, dz).
+      const invFound = 1 / found;
+      let tx = this.nbCohX * invFound;
+      let ty = this.nbCohY * invFound;
       // Sheet: pull harder toward the neighbors' depth. x1 at 0.
-      let tz = (this.nbCohZ / found - this.curZ) * (1 + 2 * this.frSheet);
+      let tz = this.nbCohZ * invFound * (1 + 2 * this.frSheet);
       // Shape: anisotropic before arrival damping, so damping still
       // governs the body and the stretch is a gain, not a spring.
       if (shape >= 0.001) {
-        if (P.swim) shapeAniso(tx, ty, tz, this.curMhX, this.curMhY, this.curMhZ, shape);
+        if (this.frSwim === 1) shapeAniso(tx, ty, tz, this.curMhX, this.curMhY, this.curMhZ, shape);
         else shapeAniso(tx, ty, tz, this.frHeadX, this.frHeadY, this.frHeadZ, shape);
         tx = ANISO[0]; ty = ANISO[1]; tz = ANISO[2];
       }
-      let tl = Math.sqrt(tx * tx + ty * ty + tz * tz);
-      if (tl > 1e-5) {
-        const arrive = maxSpeed * Math.min(1, tl / this.frArriveR);
-        tx = (tx / tl) * arrive - vx;
-        ty = (ty / tl) * arrive - vy;
-        tz = (tz / tl) * arrive - vz;
-        tl = Math.sqrt(tx * tx + ty * ty + tz * tz);
-        if (tl > MAX_FORCE) {
-          const f = MAX_FORCE / tl;
+      const tl2 = tx * tx + ty * ty + tz * tz;
+      if (tl2 > 1e-10) {
+        const tl = Math.sqrt(tl2);
+        const arrive = maxSpeed * Math.min(1, tl * this.frInvArriveR);
+        const invTl = arrive / tl;
+        tx = tx * invTl - vx;
+        ty = ty * invTl - vy;
+        tz = tz * invTl - vz;
+        const c2 = tx * tx + ty * ty + tz * tz;
+        if (c2 > MAX_FORCE2) {
+          const f = MAX_FORCE / Math.sqrt(c2);
           tx *= f; ty *= f; tz *= f;
         }
         // Threat close (or in flight): panic scatters the shoal. Threat
         // gone: fear flips into an urgent drive to get back to the group.
         const threatNear = this.curThreatNear === 1;
         const inFlight = this.curInFlight === 1;
-        let coh = P.cohesion * this.frDirCoh * social;
+        let coh = this.frCohBase * social;
         if ((threatNear && fearI > 0.01) || inFlight) {
           coh *= 1 - fearI * 0.6;
         } else if (fearI > 0.08) {
           // sqrt keeps the regroup urge alive — but not into the tail,
           // or the shoal slowly packs itself into a center clump.
-          coh *= 1 + Math.sqrt(fearI) * P.regroup * 0.8;
+          coh *= 1 + Math.sqrt(fearI) * this.frRegroup08;
         }
         ax += tx * coh;
         ay += ty * coh;
@@ -2423,22 +2755,25 @@ export class ParticleSystem extends SchoolDirector implements SwarmSystem {
     // Alignment — match the neighbors' heading at their actual pace
     // (normalizing to maxSpeed would make an idle swarm race around).
     // Every mode, so a wander group swims as one body.
-    let mx = this.nbAlnX / this.nbAlnWeight;
-    let my = this.nbAlnY / this.nbAlnWeight;
-    let mz = this.nbAlnZ / this.nbAlnWeight;
-    const ml = Math.sqrt(mx * mx + my * my + mz * mz);
-    if (ml > 1e-5) {
+    const invAlnW = 1 / this.nbAlnWeight;
+    let mx = this.nbAlnX * invAlnW;
+    let my = this.nbAlnY * invAlnW;
+    let mz = this.nbAlnZ * invAlnW;
+    const ml2 = mx * mx + my * my + mz * mz;
+    if (ml2 > 1e-10) {
+      const ml = Math.sqrt(ml2);
       const match = Math.min(maxSpeed, ml * 1.15);
-      mx = (mx / ml) * match - vx;
-      my = (my / ml) * match - vy;
-      mz = (mz / ml) * match - vz;
-      const mm = Math.sqrt(mx * mx + my * my + mz * mz);
-      if (mm > MAX_FORCE) {
-        const f = MAX_FORCE / mm;
+      const invMl = match / ml;
+      mx = mx * invMl - vx;
+      my = my * invMl - vy;
+      mz = mz * invMl - vz;
+      const mm2 = mx * mx + my * my + mz * mz;
+      if (mm2 > MAX_FORCE2) {
+        const f = MAX_FORCE / Math.sqrt(mm2);
         mx *= f; my *= f; mz *= f;
       }
       // ...but a fleeing (or turning) school moves as one.
-      const aln = P.alignment * this.frDirAlign * social * (1 + fearI * 0.8);
+      const aln = this.frAlnBase * social * (1 + fearI * 0.8);
       ax += mx * aln;
       ay += my * aln;
       az += mz * aln;
@@ -2449,71 +2784,61 @@ export class ParticleSystem extends SchoolDirector implements SwarmSystem {
     this.curAZ = az;
   }
 
-  /** The school's collective will: cruise along the shared heading. */
-  private schoolWill(): void {
-    const driveW = this.frDriveW;
-    if (this.curMode === FLOCK && driveW > 0.01) {
-      const want = this.frMaxSpeedBase * this.curSpdF * this.frDirSpeed;
-      let wx = this.curMhX * want - this.curVX;
-      let wy = this.curMhY * want - this.curVY;
-      let wz = this.curMhZ * want - this.curVZ;
-      const wl = Math.sqrt(wx * wx + wy * wy + wz * wz);
-      if (wl > MAX_FORCE) {
-        const f = MAX_FORCE / wl;
-        wx *= f; wy *= f; wz *= f;
-      }
-      const w = driveW * (0.7 + 0.3 * this.curSocial);
-      this.curAX += wx * w;
-      this.curAY += wy * w;
-      this.curAZ += wz * w;
-    }
-  }
-
-  /** Ambient flow field: layered sine currents + global swirl. */
-  private ambientFlow(): void {
-    const P = this.params;
+  /** School collective drive + ambient flow/swirl/jitter + sheet flattening. */
+  private ambientAndDrive(i: number): void {
     const x = this.curX;
     const y = this.curY;
     const z = this.curZ;
     let ax = this.curAX, ay = this.curAY, az = this.curAZ;
-    if (P.flowStrength > 0) {
-      const kx = this.frKx;
-      const ky = this.frKy;
-      const kz = this.frKz;
-      const ft = this.frFt;
-      ax += Math.sin(ky * y + ft) * Math.cos(kz * z - ft * 0.7) * P.flowStrength;
-      ay += Math.sin(kz * z + ft * 1.1) * Math.cos(kx * x + ft * 0.6) * P.flowStrength;
-      az += Math.sin(kx * x - ft * 0.8) * Math.cos(ky * y + ft * 0.5) * P.flowStrength * 0.6;
+    const m = this.curMode;
+
+    const driveW = this.frDriveW;
+    if (m === FLOCK && driveW > 0.01) {
+      const want = this.frMaxSpeedBase * this.curSpdF * this.frDirSpeed;
+      let wx = this.curMhX * want - this.curVX;
+      let wy = this.curMhY * want - this.curVY;
+      let wz = this.curMhZ * want - this.curVZ;
+      const wl2 = wx * wx + wy * wy + wz * wz;
+      if (wl2 > MAX_FORCE2) {
+        const f = MAX_FORCE / Math.sqrt(wl2);
+        wx *= f; wy *= f; wz *= f;
+      }
+      const w = driveW * (0.7 + 0.3 * this.curSocial);
+      ax += wx * w;
+      ay += wy * w;
+      az += wz * w;
     }
-    if (P.swirl > 0) {
-      const rr = Math.sqrt(x * x + z * z) + 1;
-      ax += (-z / rr) * P.swirl;
-      az += (x / rr) * P.swirl;
+
+    const flowS = this.frFlowS;
+    if (flowS > 0) {
+      const kx = this.frKx * x;
+      const ky = this.frKy * y;
+      const kz = this.frKz * z;
+      ax += Math.sin(ky + this.frFt) * Math.cos(kz - this.frFt07) * flowS;
+      ay += Math.sin(kz + this.frFt11) * Math.cos(kx + this.frFt06) * flowS;
+      az += Math.sin(kx - this.frFt08) * Math.cos(ky + this.frFt05) * this.frFlowSZ;
     }
-    if (P.jitter > 0) {
-      const t = this.frT;
-      const seed = this.curSeed;
-      ax += Math.sin(t * 1.9 + seed * 61.0) * P.jitter * 1.2;
-      ay += Math.sin(t * 1.6 + seed * 47.0) * P.jitter * 1.2;
-      az += Math.sin(t * 2.2 + seed * 29.0) * P.jitter * 0.8;
+    const swirl = this.frSwirl;
+    if (swirl > 0) {
+      const k = swirl / (Math.sqrt(x * x + z * z) + 1);
+      ax += -z * k;
+      az += x * k;
     }
+    const jitXY = this.frJitXY;
+    if (jitXY > 0) {
+      // sin(t*w + seed*k) = sin(t*w)*cos(seed*k) + cos(t*w)*sin(seed*k)
+      ax += (this.frSinT1 * this.jCos1[i] + this.frCosT1 * this.jSin1[i]) * jitXY;
+      ay += (this.frSinT2 * this.jCos2[i] + this.frCosT2 * this.jSin2[i]) * jitXY;
+      az += (this.frSinT3 * this.jCos3[i] + this.frCosT3 * this.jSin3[i]) * this.frJitZ;
+    }
+    const sheet = this.frSheet;
+    if (sheet > 0.001 && (m === FLOCK || m === WANDER)) {
+      az += (this.frCenZ - z) * (sheet * 6) - this.curVZ * (sheet * 2);
+    }
+
     this.curAX = ax;
     this.curAY = ay;
     this.curAZ = az;
-  }
-
-  /**
-   * Sheet: flatten the school toward the view plane. A school many fish
-   * deep along the camera axis averages its density waves away; a few
-   * deep, waves, holes and collapses show. A damped spring in z toward the
-   * school's mean depth.
-   */
-  private sheetPull(): void {
-    const sheet = this.frSheet;
-    const m = this.curMode;
-    if (sheet > 0.001 && (m === FLOCK || m === WANDER)) {
-      this.curAZ += (this.frCenZ - this.curZ) * (sheet * 6) - this.curVZ * (sheet * 2);
-    }
   }
 
   /** Mode behaviors: flock (flockHome), wander, return. */
@@ -2579,7 +2904,6 @@ export class ParticleSystem extends SchoolDirector implements SwarmSystem {
 
   /** The flock mode: roam anchor, recentering, selfish herd, wall, mill. */
   private flockHome(): void {
-    const P = this.params;
     const x = this.curX;
     const y = this.curY;
     const z = this.curZ;
@@ -2592,8 +2916,9 @@ export class ParticleSystem extends SchoolDirector implements SwarmSystem {
     let anX = -hx * 0.02, anY = -hy * 0.02, anZ = -hz * 0.02;
     // The resting body elongates too: same anisotropy on the anchor.
     const shape = this.frShape;
+    const swim = this.frSwim === 1;
     if (shape >= 0.001) {
-      if (P.swim) shapeAniso(anX, anY, anZ, this.curMhX, this.curMhY, this.curMhZ, shape);
+      if (swim) shapeAniso(anX, anY, anZ, this.curMhX, this.curMhY, this.curMhZ, shape);
       else shapeAniso(anX, anY, anZ, this.frHeadX, this.frHeadY, this.frHeadZ, shape);
       anX = ANISO[0]; anY = ANISO[1]; anZ = ANISO[2];
     }
@@ -2603,18 +2928,17 @@ export class ParticleSystem extends SchoolDirector implements SwarmSystem {
     // Selfish herd: every fish wants deeper into the school; rel² makes
     // edge fish rush and core fish idle. No arrival damping on purpose:
     // separation and crowd dim push back, and that standoff is the pulse.
-    const herd = this.frHerd;
-    if (herd > 0.001) {
-      const herdGain = this.frHerdGain;
+    if (this.frHerd > 0.001) {
       const hvx = this.frHcX - x;
       const hvy = this.frHcY - y;
       const hvz = this.frHcZ - z;
-      const hdc = Math.sqrt(hvx * hvx + hvy * hvy + hvz * hvz);
-      if (hdc > 0.3) {
-        const rel = Math.min(2, hdc / Math.max(1, P.containRadius * 0.8));
-        const g = (herd * herdGain * 12 * rel * rel) / hdc;
-        if (P.swim) {
-          const run = shape * smoothstep(0.3, 0.85, this.frDirSpeed) * (1 - this.curFear);
+      const hdc2 = hvx * hvx + hvy * hvy + hvz * hvz;
+      if (hdc2 > 0.09) {
+        const hdc = Math.sqrt(hdc2);
+        const rel = Math.min(2, hdc * this.frInvHerdRef);
+        const g = (this.frHerdScale * rel * rel) / hdc;
+        if (swim) {
+          const run = this.frHerdRun * (1 - this.curFear);
           shapeAniso(hvx, hvy, hvz, this.curMhX, this.curMhY, this.curMhZ, run);
           ax += ANISO[0] * g;
           ay += ANISO[1] * g;
@@ -2627,12 +2951,12 @@ export class ParticleSystem extends SchoolDirector implements SwarmSystem {
       }
       // An alarm collapse lifts the speed cap so the rush in is
       // visible. Nothing at herdGain 1 (every mood but contract).
-      this.curRallyBoost = Math.max(this.curRallyBoost, 0.5 * herd * (herdGain - 1));
+      if (this.frHerdBoost > this.curRallyBoost) this.curRallyBoost = this.frHerdBoost;
     }
-    const breatheR = this.frBreatheR;
-    const rHome = Math.sqrt(hx * hx + hy * hy + hz * hz);
-    if (rHome > breatheR) {
-      const over = rHome - breatheR;
+    const rHome2 = hx * hx + hy * hy + hz * hz;
+    if (rHome2 > this.frBreatheR2) {
+      const rHome = Math.sqrt(rHome2);
+      const over = rHome - this.frBreatheR;
       const k = (over * over * 0.16) / rHome;
       ax += -hx * k;
       ay += -hy * k;
@@ -2883,66 +3207,63 @@ export class ParticleSystem extends SchoolDirector implements SwarmSystem {
 
   /** Burst-and-glide gait: thrust, then coast. */
   private gaitStep(i: number): void {
-    const P = this.params;
-    if (P.gait > 0.01) {
-      const gaitClock = this.gaitClock;
-      const before = gaitClock[i];
-      gaitClock[i] -= this.frDt * this.frGaitRate;
-      const after = gaitClock[i];
-      const duration = GPU_TUNING.strokeDuration;
-      // Integrate the thrust curve over this step, carrying any overshoot
-      // into the next coast so the pace is independent of frame rate.
-      const stroke = P.swim
-        ? smoothstep(0, duration, before) - smoothstep(0, duration, after)
-        : after <= 0 ? 1 : 0;
-      if (gaitClock[i] <= 0) {
-        gaitClock[i] = 0.35 + Math.random() * 1.1 + (P.swim ? after : 0);
-      }
-      if (stroke > 0) {
-        // Thrust along current motion, blended with the fish's heading
-        // (the turn wave's, so fish the front hasn't reached don't get
-        // thrust onto the new heading early).
-        let vx = this.curVX;
-        let vy = this.curVY;
-        let vz = this.curVZ;
-        const mhX = this.curMhX;
-        const mhY = this.curMhY;
-        const mhZ = this.curMhZ;
-        const dirSpeed = this.frDirSpeed;
-        const sp = Math.sqrt(vx * vx + vy * vy + vz * vz);
-        const blend = this.curMode === FLOCK ? dirSpeed * 1.2 : 0.2;
-        const dxT = (sp > 0.2 ? vx / sp : mhX) + mhX * blend;
-        const dyT = (sp > 0.2 ? vy / sp : mhY) + mhY * blend;
-        const dzT = (sp > 0.2 ? vz / sp : mhZ) + mhZ * blend;
-        const dl = Math.sqrt(dxT * dxT + dyT * dyT + dzT * dzT) || 1;
-        const imp =
-          P.gait * this.curSpdF * (0.4 + dirSpeed * 0.9 + this.curFear * 0.7) *
-          this.frMaxSpeedBase * 0.34;
-        vx += (dxT / dl) * imp * stroke;
-        vy += (dyT / dl) * imp * stroke;
-        vz += (dzT / dl) * imp * stroke * 0.7;
-        this.curVX = vx;
-        this.curVY = vy;
-        this.curVZ = vz;
-        const crest = before > 0.5 * duration && after <= 0.5 * duration;
-        if (imp > 0.35 && (!P.swim || crest)) {
-          this.glow[i] = Math.max(this.glow[i], imp * (P.swim ? 0.32 : 0.5));
-        }
+    if (this.frGaitOn === 0) return;
+    const gaitClock = this.gaitClock;
+    const before = gaitClock[i];
+    const after = before - this.frDtGait;
+    const duration = GPU_TUNING.strokeDuration;
+    const swim = this.frSwim === 1;
+    // ~85% of fish are coasting past the stroke window: skip smoothstep entirely.
+    if (after >= duration) {
+      gaitClock[i] = after;
+      return;
+    }
+    gaitClock[i] = after <= 0 ? 0.35 + Math.random() * 1.1 + (swim ? after : 0) : after;
+    const stroke = swim
+      ? smoothstep(0, duration, before) - smoothstep(0, duration, after)
+      : after <= 0 ? 1 : 0;
+    if (stroke > 0) {
+      let vx = this.curVX;
+      let vy = this.curVY;
+      let vz = this.curVZ;
+      const mhX = this.curMhX;
+      const mhY = this.curMhY;
+      const mhZ = this.curMhZ;
+      const sp = this.curSpd;
+      const blend = this.curMode === FLOCK ? this.frDirSpeed * 1.2 : 0.2;
+      const dxT = (sp > 0.2 ? vx / sp : mhX) + mhX * blend;
+      const dyT = (sp > 0.2 ? vy / sp : mhY) + mhY * blend;
+      const dzT = (sp > 0.2 ? vz / sp : mhZ) + mhZ * blend;
+      const dl = Math.sqrt(dxT * dxT + dyT * dyT + dzT * dzT) || 1;
+      const imp = this.frGaitBase * this.curSpdF * (this.frGaitDir + this.curFear * 0.7);
+      const s = (imp * stroke) / dl;
+      vx += dxT * s;
+      vy += dyT * s;
+      vz += dzT * s * 0.7;
+      this.curVX = vx;
+      this.curVY = vy;
+      this.curVZ = vz;
+      const crest = before > 0.5 * duration && after <= 0.5 * duration;
+      if (imp > 0.35 && (!swim || crest)) {
+        const g = imp * (swim ? 0.32 : 0.5);
+        if (g > this.glow[i]) this.glow[i] = g;
       }
     }
   }
 
-  /** Integrate: velocity under the speed cap, then position. */
-  private integrate(i: number): void {
+  /** Integrate velocity/position, update shear glow, decay flash, and accumulate school sums. */
+  private integrateAndBookkeep(i: number): void {
     const i3 = i * 3;
     const dt = this.frDt;
     const dragF = this.frDragF;
-    let vx = (this.curVX + (this.curAX + this.curPkX) * dt) * dragF;
-    let vy = (this.curVY + (this.curAY + this.curPkY) * dt) * dragF;
-    let vz = (this.curVZ + (this.curAZ + this.curPkZ) * dt) * dragF;
+    const ax = this.curAX;
+    const ay = this.curAY;
+    const az = this.curAZ;
+    let vx = (this.curVX + (ax + this.curPkX) * dt) * dragF;
+    let vy = (this.curVY + (ay + this.curPkY) * dt) * dragF;
+    let vz = (this.curVZ + (az + this.curPkZ) * dt) * dragF;
 
     const sp2 = vx * vx + vy * vy + vz * vz;
-    // maxSpeed also feeds the steering targets; only the hard cap rises.
     const cap =
       this.curMaxSpeed * (1 + 0.8 * this.curRallyBoost) *
       (this.curMode === WANDER ? 0.85 : 1) + 0.4;
@@ -2951,59 +3272,42 @@ export class ParticleSystem extends SchoolDirector implements SwarmSystem {
       vx *= f; vy *= f; vz *= f;
     }
 
+    const nx = this.curX + vx * dt;
+    const ny = this.curY + vy * dt;
+    const nz = this.curZ + vz * dt;
     const vel = this.vel;
     const pos = this.pos;
     vel[i3] = vx;
     vel[i3 + 1] = vy;
     vel[i3 + 2] = vz;
-    pos[i3] = this.curX + vx * dt;
-    pos[i3 + 1] = this.curY + vy * dt;
-    pos[i3 + 2] = this.curZ + vz * dt;
-  }
+    pos[i3] = nx;
+    pos[i3 + 1] = ny;
+    pos[i3 + 2] = nz;
 
-  /**
-   * Shear-triggered luminescence: agitation glows (like dinoflagellates
-   * firing when the water shears around them). Soft knee: steady cruising
-   * forces stay dark — only above-baseline acceleration (turn waves,
-   * thrusts, strikes) fires the light.
-   */
-  private shearGlow(i: number): void {
-    const ax = this.curAX;
-    const ay = this.curAY;
-    const az = this.curAZ;
-    const aMag = Math.sqrt(ax * ax + ay * ay + az * az);
-    const gTarget = Math.min(
-      1,
-      Math.max(0, aMag - TUNING.glowKnee) * TUNING.glowGain,
-    );
+    // Shear-triggered luminescence with the soft knee (HANDOFF §4.6).
+    const a2 = ax * ax + ay * ay + az * az;
+    const gTarget =
+      a2 <= GLOW_KNEE2 ? 0 : Math.min(1, (Math.sqrt(a2) - TUNING.glowKnee) * TUNING.glowGain);
     const glow = this.glow;
     glow[i] += (gTarget - glow[i]) * this.frGlowK;
-  }
 
-  /** Flash bookkeeping, and fish i's share of the school-wide sums. */
-  private flashBookkeeping(i: number): void {
+    // Flash decay & refractory bookkeeping.
     const energy = this.energy;
     let e = energy[i] * this.frEnergyDecay;
     if (e < 0.005) e = 0;
     energy[i] = e;
     if (this.fired[i] === 1 && e < TUNING.flashEndsBelow) {
       this.fired[i] = 0;
-      this.refract[i] = this.params.refractory;
+      this.refract[i] = this.frRefractory;
     }
 
+    // School-wide sums (centroid, spread about last frame's centroid, mean fear).
     this.sumFear += this.curFear;
     if (this.mode[i] === FLOCK) {
-      const pos = this.pos;
-      const i3 = i * 3;
-      const nx = pos[i3];
-      const ny = pos[i3 + 1];
-      const nz = pos[i3 + 2];
       this.sumCX += nx;
       this.sumCY += ny;
       this.sumCZ += nz;
       this.sumCN++;
-      // Spread about last frame's centroid (the GPU reduction's choice;
-      // the bias is negligible at swimming speed).
       const sx = nx - this.frCenX;
       const sy = ny - this.frCenY;
       const sz = nz - this.frCenZ;

@@ -331,7 +331,7 @@ export const GPU_TUNING = {
   sparkDart: 0.8,
   sparkBeyond: 1.2,
   /** Compute workgroup size for the per-particle kernels. */
-  workgroupSize: 64,
+  workgroupSize: 128,
   /** Max host→GPU events applied per frame (burst/startle/vanguard/...). */
   maxEvents: 16,
 } as const;

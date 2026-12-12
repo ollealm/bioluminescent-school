@@ -1,13 +1,12 @@
 import { GPU_TUNING, PALETTES, STYLE_IDS } from "../params";
 import type { GpuSwarm } from "./GpuSwarm";
-import { WGSL_SPRITES, WGSL_TONEMAP } from "./wgsl-render";
-import { FINE_CELLS } from "./wgsl-sim";
+import { makeSpriteShader, makeTonemapShader } from "./wgsl-render";
 
 /**
  * Renders the swarm straight out of the sim's storage buffers — zero
  * per-frame CPU↔GPU traffic beyond one 160-byte uniform write.
  *
- * Two passes: instanced-quad sprites accumulate additively into an HDR
+ * Two passes: single-triangle sprites accumulate additively into an HDR
  * rgba16float target (the reference's exact sprite math), then a
  * hue-preserving shoulder tonemap resolves to the canvas with alpha 0 —
  * with a premultiplied canvas that composites as pure addition over the
@@ -63,9 +62,10 @@ export class GpuRenderer {
 
   private createPipelines(): void {
     const dev = this.device;
+    const useF16 = dev.features.has("shader-f16");
     const spriteModule = dev.createShaderModule({
       label: "sprites",
-      code: WGSL_SPRITES,
+      code: makeSpriteShader(useF16),
     });
     spriteModule.getCompilationInfo().then((info) => {
       for (const m of info.messages) {
@@ -92,12 +92,12 @@ export class GpuRenderer {
           },
         ],
       },
-      primitive: { topology: "triangle-strip" },
+      primitive: { topology: "triangle-list" },
     });
 
     const tonemapModule = dev.createShaderModule({
       label: "tonemap",
-      code: WGSL_TONEMAP,
+      code: makeTonemapShader(useF16),
     });
     tonemapModule.getCompilationInfo().then((info) => {
       for (const m of info.messages) {
@@ -149,24 +149,21 @@ export class GpuRenderer {
   private syncSpriteGroups(): void {
     if (this.boundGeneration === this.system.generation) return;
     const layout = this.spritePipeline.getBindGroupLayout(0);
-    const [a, b] = this.system.dynBuffers();
-    const make = (dyn: GPUBuffer) =>
+    const [a, b] = this.system.hotBuffers();
+    const make = (hot: GPUBuffer) =>
       this.device.createBindGroup({
         layout,
         entries: [
           { binding: 0, resource: { buffer: this.uniformsB } },
-          { binding: 1, resource: { buffer: dyn } },
-          { binding: 2, resource: { buffer: this.system.selfBuffer() } },
-          { binding: 3, resource: { buffer: this.system.staticsBuffer() } },
-          // Re-created on rebuild like the others; the generation check covers it.
-          { binding: 4, resource: { buffer: this.system.gridDataBuffer() } },
+          { binding: 1, resource: { buffer: hot } },
         ],
       });
     this.spriteGroups = [make(a), make(b)];
     this.boundGeneration = this.system.generation;
   }
 
-  render(): void {
+  /** Encode sprite + tonemap render passes into an existing command encoder. */
+  encodeRender(enc: GPUCommandEncoder): void {
     if (!this.hdr) return;
     const sys = this.system;
     this.syncSpriteGroups();
@@ -203,14 +200,6 @@ export class GpuRenderer {
     R[29] = ((v >> 8) & 255) / 255;
     R[30] = (v & 255) / 255;
     R[31] = sys.camera.z;
-    // Crowd dim reference: the fine-grid 27-cell count a fish sees at the
-    // school's own *live* mean density — count spread over the uniform ball
-    // with the school's measured RMS radius (R = rms·√(5/3)). nRef is the
-    // school's own mean density, so a contracted school keeps its brightness
-    // and only local excess (pile-ups above that mean) is dimmed. A nominal
-    // tank-sized ball dimmed the whole body whenever the director's contract
-    // mood condensed it. One-pole smoothed (τ = 0.5 s) so the readback's
-    // ~2-frame staleness and noise can't flicker the brightness.
     const nowMs = performance.now();
     const dt =
       this.lastRenderMs < 0 ? 1 / 60 : Math.min(0.25, Math.max(0, (nowMs - this.lastRenderMs) / 1000));
@@ -222,12 +211,11 @@ export class GpuRenderer {
     R[32] = this.nRef;
     R[33] = P.crowdDim ?? 0;
     R[34] = P.flashSize ?? 0.45;
-    // Hashed fine grid: other cells' fish sharing the 27 buckets, on average.
-    R[35] = (27 * sys.getCount()) / FINE_CELLS;
+    // Toroidal 64×64×32 fine grid has no hash collisions inside the school.
+    R[35] = 0;
     R[36] = P.swim ? 1 : 0;
     this.device.queue.writeBuffer(this.uniformsB, 0, R);
 
-    const enc = this.device.createCommandEncoder({ label: "render" });
     const spritePass = enc.beginRenderPass({
       colorAttachments: [
         {
@@ -240,7 +228,7 @@ export class GpuRenderer {
     });
     spritePass.setPipeline(this.spritePipeline);
     spritePass.setBindGroup(0, this.spriteGroups![sys.currentParity()]);
-    spritePass.draw(4, sys.getCount());
+    spritePass.draw(sys.getCount() * 3);
     spritePass.end();
 
     const canvasView = this.context.getCurrentTexture().createView();
@@ -258,7 +246,12 @@ export class GpuRenderer {
     tonemapPass.setBindGroup(0, this.tonemapGroup);
     tonemapPass.draw(3);
     tonemapPass.end();
+  }
 
+  render(): void {
+    if (!this.hdr) return;
+    const enc = this.device.createCommandEncoder({ label: "render" });
+    this.encodeRender(enc);
     this.device.queue.submit([enc.finish()]);
   }
 
@@ -283,7 +276,7 @@ export class GpuRenderer {
       if (pass === "sprites") {
         rp.setPipeline(this.spritePipeline);
         rp.setBindGroup(0, this.spriteGroups![sys.currentParity()]);
-        rp.draw(4, sys.getCount());
+        rp.draw(sys.getCount() * 3);
       } else {
         rp.setPipeline(this.tonemapPipeline);
         rp.setBindGroup(0, this.tonemapGroup);

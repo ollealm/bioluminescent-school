@@ -15,7 +15,7 @@ import { GPU_TUNING, TUNING } from "../params";
  *   U[1]  head.xyz, eventCount
  *   U[2]  dirAlign, dirCoh, driveW, dirSpeed
  *   U[3]  millF, gaitRate, breatheR, farR
- *   U[4]  roamTarget.xyz, fine-entries offset in gridData
+ *   U[4]  roamTarget.xyz, allocated capacity (vec4f stride inside gridPos)
  *   U[5]  pointer.xyz, pointerActive
  *   U[6]  lead.xyz, pvm                 (lead = pointer + velocity lead)
  *   U[7]  velHat.xyz, mouseRadius
@@ -42,7 +42,7 @@ import { GPU_TUNING, TUNING } from "../params";
  *                                        (< 0 = no wave) and recruits wanted)
  *   U[22] spark.xyz, sparkRadius         (the click's light; 0 = no spark)
  *   U[23] lureNear, lureStill, swim, turnArc (signed rotation in radians)
- *   U[24] spark and lure recruitment probabilities for this step, 0, 0
+ *   U[24] spark and lure recruitment probabilities for this step, crowdDim, parity
  */
 
 /** Uniform array length in vec4s. Shared with GpuSwarm.ts. */
@@ -56,41 +56,34 @@ if ((FINE_CELLS & (FINE_CELLS - 1)) !== 0) throw new Error("fineBuckets must be 
 const CELLS_JS = D * D * D;
 
 /**
- * Fine collision grid geometry. Shared by the sim (collision pushout) and
- * the sprite shader (crowd dim): both index the same cells, so they must
- * stay one definition.
+ * Fine collision grid geometry: a 64×64×32 toroidal grid (131,072 cells)
+ * spanning 28.8 × 28.8 × 14.4 world units without collisions inside the
+ * school, preserving 3D spatial locality along X rows.
  */
 export const WGSL_FINE_GRID = /* wgsl */ `
-const FINE_CELLS: u32 = ${FINE_CELLS}u; // hash buckets
+const FINE_CELLS: u32 = ${FINE_CELLS}u; // 64 * 64 * 32 toroidal cells
 const FINE_INV: f32 = ${1 / GPU_TUNING.fineCellSize};
 const FINE_CELL_SZ: f32 = ${GPU_TUNING.fineCellSize};
 
-// Cell coordinates, unbounded: the grid is hashed, so every fish is in its
-// true cell wherever it swims.
+// Cell coordinates, unbounded: toroidal wrapping keeps every fish in its
+// true cell wherever it swims without clamping to edge cells.
 fn fineCoord(p: vec3f) -> vec3i {
   return vec3i(floor(p * FINE_INV));
 }
 
-// A cell's bucket. Cells can share one: readers check an entry's own cell
-// (fineCoord of its position) or correct for sharing on average.
+// Toroidal 64x64x32 cell index: zero hash collisions inside a 28.8x28.8x14.4 u
+// volume and contiguous along X so 3-cell rows form one memory span.
 fn fineIndex(c: vec3i) -> u32 {
-  var h = (bitcast<u32>(c.x) * 0x8da6b343u) ^ (bitcast<u32>(c.y) * 0xd8163841u)
-    ^ (bitcast<u32>(c.z) * 0xcb1ab31fu);
-  h ^= h >> 16u;
-  h *= 0x7feb352du;
-  h ^= h >> 15u;
-  return h & (FINE_CELLS - 1u);
+  return (bitcast<u32>(c.x) & 63u)
+    | ((bitcast<u32>(c.y) & 63u) << 6u)
+    | ((bitcast<u32>(c.z) & 31u) << 12u);
+}
+
+// True iff c lies outside the 64×64×32 bijective box [-32, 31]×[-32, 31]×[-16, 15].
+fn isFineOuter(c: vec3i) -> bool {
+  return any(c < vec3i(-32, -32, -16)) || any(c > vec3i(31, 31, 15));
 }
 `;
-
-/** The 27 neighbor-cell offsets as a WGSL const array. */
-function offsets27(): string {
-  const rows: string[] = [];
-  for (let z = -1; z <= 1; z++)
-    for (let y = -1; y <= 1; y++)
-      for (let x = -1; x <= 1; x++) rows.push(`vec3i(${x}, ${y}, ${z})`);
-  return rows.join(", ");
-}
 
 /** Shared preamble: constants, structs, hash. */
 export const WGSL_COMMON = /* wgsl */ `
@@ -119,9 +112,9 @@ const PAIR_RANGE: f32 = ${GPU_TUNING.pairPushRange};
 ${WGSL_FINE_GRID}
 
 // The two grids share two buffers. gridData (u32): fine starts, coarse
-// starts, coarse entries, fine entries — the fine-entries offset depends on
-// the allocated capacity and arrives in U[4].w. gridAtomics (atomic<u32>):
-// coarse counts, fine counts, coarse cursors, fine cursors.
+// starts, coarse entries (fine particle indices live in gridPos[0..cap).w).
+// gridAtomics (atomic<u32>): coarse counts, fine counts, coarse cursors,
+// fine cursors.
 const FS_OFF: u32 = 0u;
 const CS_OFF: u32 = ${FINE_CELLS + 1}u;
 const CE_OFF: u32 = ${FINE_CELLS + 1 + CELLS_JS + 1}u;
@@ -130,6 +123,10 @@ const FC_OFF: u32 = ${CELLS_JS}u;
 const CU_OFF: u32 = ${CELLS_JS + FINE_CELLS}u;
 const FU_OFF: u32 = ${2 * CELLS_JS + FINE_CELLS}u;
 const ATOMICS_LEN: u32 = ${2 * (CELLS_JS + FINE_CELLS)}u;
+// Bit 31 of fine cell counts/starts marks cells containing any outer particle
+// (outside [-32, 31]×[-32, 31]×[-16, 15]), enabling exact non-wrapping crowd dim.
+const COUNT_MASK: u32 = 0x7fffffffu;
+const OUTER_BIT: u32 = 0x80000000u;
 const WEDGE_AHEAD: f32 = ${GPU_TUNING.wedgeAhead};
 const WEDGE_SIDE: f32 = ${GPU_TUNING.wedgeSide};
 const WEDGE_SPEED_REF: f32 = ${GPU_TUNING.wedgeSpeedRef};
@@ -152,20 +149,19 @@ const EV_SHIVER: u32 = 8u;
 const STRIKE_REACH: f32 = ${GPU_TUNING.strikeReach};
 const STRIKE_APEX: f32 = ${GPU_TUNING.strikeApexWidth};
 
-struct Dyn {
-  pe: vec4f, // pos.xyz, energy
-  vf: vec4f, // vel.xyz, fear
-  pu: vec4f, // pulse epicenter.xyz, pulseSign
-}
-
-struct SelfState {
-  s1: vec4f, // glow, refract, gaitClock, modeTimer
-  s2: vec4f, // wanderDir.xyz, flags (mode | fired<<2, stored as f32)
-}
-
-struct Stat {
+struct Hot {
+  pe: vec4f,        // pos.xyz, energy
+  vf: vec4f,        // vel.xyz, fear
   colorSize: vec4f, // rgb, size
-  traits: vec4f,    // speedFactor, social, seed, 0
+  gsfc: vec2f,      // glow, seed
+  flagsCrowd: u32,  // low 16 bits: flags (mode | fired<<2); high 16 bits: f16(nLocal)
+  origId: u32,      // permanent particle ID (for static draws, recolor, resize)
+}
+
+struct Cold {
+  pu: vec4f,        // pulse epicenter.xyz, pulseSign
+  sim1: vec4f,      // refract, gaitClock, modeTimer, speedFactor
+  wanderSoc: vec4f, // wanderDir.xyz, social
 }
 
 struct Ev {
@@ -181,11 +177,13 @@ fn pcg(v: u32) -> u32 {
   return (w >> 22u) ^ w;
 }
 
-fn packFlags(mode: u32, fired: bool) -> f32 {
-  return f32(mode | (select(0u, 1u, fired) << 2u));
+fn packFlagsCrowd(mode: u32, fired: bool, nLocal: f32) -> u32 {
+  let flags = mode | (select(0u, 1u, fired) << 2u);
+  let hi = pack2x16float(vec2f(0.0, min(nLocal, 65000.0))) & 0xffff0000u;
+  return hi | flags;
 }
-fn flagsMode(w: f32) -> u32 { return u32(w) & 3u; }
-fn flagsFired(w: f32) -> bool { return (u32(w) & 4u) != 0u; }
+fn flagsMode(w: u32) -> u32 { return w & 3u; }
+fn flagsFired(w: u32) -> bool { return (w & 4u) != 0u; }
 
 fn cellCoord(v: f32, invCell: f32) -> i32 {
   return clamp(i32(floor(v * invCell)) + (D / 2), 0, D - 1);
@@ -207,39 +205,84 @@ export const WGSL_GRID = /* wgsl */ `
 ${WGSL_COMMON}
 
 @group(0) @binding(0) var<uniform> U: array<vec4f, ${U_VEC4S}>;
-@group(0) @binding(1) var<storage, read> dynIn: array<Dyn>;
+@group(0) @binding(1) var<storage, read> hotIn: array<Hot>;
 @group(0) @binding(2) var<storage, read_write> gridAtomics: array<atomic<u32>>;
 @group(0) @binding(3) var<storage, read_write> gridData: array<u32>;
-
-@compute @workgroup_size(256)
-fn clearGrid(@builtin(global_invocation_id) gid: vec3u) {
-  // Clears both grids' counts (cursors are initialized by the scans).
-  if (gid.x < CELLS + FINE_CELLS) { atomicStore(&gridAtomics[gid.x], 0u); }
-}
+// Compact spatially-sorted particle state written by scatterGrid:
+//   [0 .. cap)       finePos  = vec4f(pos.xyz, bitcast<f32>(i))
+//   [cap .. 2*cap)   coarsePe = vec4f(pos.xyz, energy)
+//   [2*cap .. 3*cap) coarseVf = vec4f(vel.xyz, fear)
+@group(0) @binding(4) var<storage, read_write> gridPos: array<vec4f>;
 
 @compute @workgroup_size(256)
 fn countGrid(@builtin(global_invocation_id) gid: vec3u) {
   let i = gid.x;
   if (i >= u32(U[0].w)) { return; }
-  let p = dynIn[i].pe.xyz;
+  let p = hotIn[i].pe.xyz;
   atomicAdd(&gridAtomics[CC_OFF + coarseCellOf(p, U[8].w)], 1u);
-  atomicAdd(&gridAtomics[FC_OFF + fineCellOf(p)], 1u);
+  let fc = fineCoord(p);
+  let fCell = fineIndex(fc);
+  atomicAdd(&gridAtomics[FC_OFF + fCell], 1u);
+  if (isFineOuter(fc)) {
+    atomicOr(&gridAtomics[FC_OFF + fCell], OUTER_BIT);
+  }
 }
 
 @compute @workgroup_size(256)
 fn scatterGrid(@builtin(global_invocation_id) gid: vec3u) {
   let i = gid.x;
   if (i >= u32(U[0].w)) { return; }
-  let p = dynIn[i].pe.xyz;
+  let cap = u32(U[4].w);
+  let h = hotIn[i];
+  let pe = h.pe;
+  let vf = h.vf;
+  let p = pe.xyz;
   let cSlot = atomicAdd(&gridAtomics[CU_OFF + coarseCellOf(p, U[8].w)], 1u);
   gridData[CE_OFF + cSlot] = i;
+  gridPos[cap + cSlot] = pe;
+  gridPos[2u * cap + cSlot] = vf;
   let fSlot = atomicAdd(&gridAtomics[FU_OFF + fineCellOf(p)], 1u);
-  gridData[u32(U[4].w) + fSlot] = i; // U[4].w = fine-entries offset
+  gridPos[fSlot] = vec4f(p, bitcast<f32>(i));
 }
 `;
 
-/** Cells per scan block (one workgroup); both grids' cell counts are multiples. */
-export const SCAN_BLOCK = 256;
+/** Rare utility passes for spatially-sorted state: palette recolor & uniform shrink. */
+export const WGSL_UTIL = /* wgsl */ `
+${WGSL_COMMON}
+
+@group(0) @binding(0) var<storage, read_write> hotA: array<Hot>;
+@group(0) @binding(1) var<storage, read> colors: array<vec4f>;
+@group(0) @binding(2) var<uniform> utilU: vec4u; // x=count, y=oldCount, z=newCount, w=0
+
+@compute @workgroup_size(256)
+fn recolorState(@builtin(global_invocation_id) gid: vec3u) {
+  let k = gid.x;
+  if (k >= utilU.x) { return; }
+  hotA[k].colorSize = colors[hotA[k].origId];
+}
+
+@group(0) @binding(0) var<storage, read> pHotIn: array<Hot>;
+@group(0) @binding(1) var<storage, read_write> pHotOut: array<Hot>;
+@group(0) @binding(2) var<storage, read> pColdIn: array<Cold>;
+@group(0) @binding(3) var<storage, read_write> pColdOut: array<Cold>;
+@group(0) @binding(4) var<storage, read_write> pCounter: array<atomic<u32>>;
+@group(0) @binding(5) var<uniform> pUtilU: vec4u; // x=capacity, y=oldCount, z=newCount, w=0
+
+@compute @workgroup_size(256)
+fn partitionState(@builtin(global_invocation_id) gid: vec3u) {
+  let k = gid.x;
+  if (k >= pUtilU.y) { return; }
+  let h = pHotIn[k];
+  if (h.origId < pUtilU.z) {
+    let dst = atomicAdd(&pCounter[0], 1u);
+    pHotOut[dst] = h;
+    pColdOut[dst] = pColdIn[k];
+  }
+}
+`;
+
+/** Cells per scan block (one workgroup of 256 threads × 4 cells each). */
+export const SCAN_BLOCK = 1024;
 /** Scan blocks per grid: coarse blocks first, then fine, in one scratch buffer. */
 export const SCAN_BLOCKS_COARSE = CELLS_JS / SCAN_BLOCK;
 export const SCAN_BLOCKS_FINE = FINE_CELLS / SCAN_BLOCK;
@@ -248,13 +291,11 @@ if (!Number.isInteger(SCAN_BLOCKS_COARSE) || !Number.isInteger(SCAN_BLOCKS_FINE)
 }
 
 /**
- * Prefix scans for both grids: cell counts → start offsets + scatter
- * cursors. Three dispatches, each covering both grids: scanReduce sums each
- * 256-cell block, scanBlocks turns the block sums into block offsets (one
- * workgroup per grid), scanDown scans inside each block and adds its
- * offset. A single workgroup per grid used to walk the cells in contiguous
- * per-thread chunks: 1.3 ms of a 2.2 ms step at 25k on M-series, and a cost
- * the count governor could not shed (it is per cell, not per fish).
+ * Prefix scans for both grids: cell counts → start offsets + scatter cursors.
+ * Three dispatches covering both grids at 4 cells/thread (1,024 cells/WG):
+ *   - scanReduce: tree-reduces each 1,024-cell block (32 coarse + 128 fine WGs)
+ *   - scanBlocks: scans the block sums (≤ 128 per grid, 1 lane per block)
+ *   - scanDown:   ping-pong workgroup scan + 4-wide write of starts & cursors
  */
 export const WGSL_SCAN = /* wgsl */ `
 ${WGSL_COMMON}
@@ -266,7 +307,6 @@ ${WGSL_COMMON}
 const C_BLOCKS: u32 = ${SCAN_BLOCKS_COARSE}u;
 const F_BLOCKS: u32 = ${SCAN_BLOCKS_FINE}u;
 
-// One grid's slice of the shared buffers (offsets as in WGSL_COMMON).
 struct Span {
   cells: u32,
   count: u32,
@@ -281,72 +321,98 @@ fn spanOf(fine: bool) -> Span {
   return Span(CELLS, CC_OFF, CS_OFF, CU_OFF, 0u, C_BLOCKS);
 }
 
-var<workgroup> sh: array<u32, 256>;
+var<workgroup> shA: array<u32, 256>;
+var<workgroup> shB: array<u32, 256>;
 
-// Inclusive scan of one value per lane across the workgroup.
+// Ping-pong Hillis-Steele inclusive scan across 256 lanes (9 barriers vs 17).
 fn wgInclusive(lid: u32, v: u32) -> u32 {
-  sh[lid] = v;
+  shA[lid] = v;
   workgroupBarrier();
-  for (var o = 1u; o < 256u; o = o << 1u) {
-    var add = 0u;
-    if (lid >= o) { add = sh[lid - o]; }
-    workgroupBarrier();
-    sh[lid] += add;
-    workgroupBarrier();
-  }
-  return sh[lid];
+  shB[lid] = select(shA[lid], shA[lid] + shA[lid - 1u], lid >= 1u);
+  workgroupBarrier();
+  shA[lid] = select(shB[lid], shB[lid] + shB[lid - 2u], lid >= 2u);
+  workgroupBarrier();
+  shB[lid] = select(shA[lid], shA[lid] + shA[lid - 4u], lid >= 4u);
+  workgroupBarrier();
+  shA[lid] = select(shB[lid], shB[lid] + shB[lid - 8u], lid >= 8u);
+  workgroupBarrier();
+  shB[lid] = select(shA[lid], shA[lid] + shA[lid - 16u], lid >= 16u);
+  workgroupBarrier();
+  shA[lid] = select(shB[lid], shB[lid] + shB[lid - 32u], lid >= 32u);
+  workgroupBarrier();
+  shB[lid] = select(shA[lid], shA[lid] + shA[lid - 64u], lid >= 64u);
+  workgroupBarrier();
+  shA[lid] = select(shB[lid], shB[lid] + shB[lid - 128u], lid >= 128u);
+  workgroupBarrier();
+  return shA[lid];
 }
 
-// Dispatched with C_BLOCKS + F_BLOCKS workgroups.
+// Dispatched with C_BLOCKS + F_BLOCKS workgroups (4 cells per thread).
 @compute @workgroup_size(256)
 fn scanReduce(
   @builtin(local_invocation_index) lid: u32,
   @builtin(workgroup_id) wg: vec3u,
 ) {
   let s = spanOf(wg.x >= C_BLOCKS);
-  let cell = (wg.x - s.block0) * 256u + lid;
-  let total = wgInclusive(lid, atomicLoad(&gridAtomics[s.count + cell]));
-  if (lid == 255u) { blockSums[wg.x] = total; }
+  let base = s.count + (wg.x - s.block0) * 1024u + lid * 4u;
+  let sum = (atomicLoad(&gridAtomics[base]) & COUNT_MASK)
+    + (atomicLoad(&gridAtomics[base + 1u]) & COUNT_MASK)
+    + (atomicLoad(&gridAtomics[base + 2u]) & COUNT_MASK)
+    + (atomicLoad(&gridAtomics[base + 3u]) & COUNT_MASK);
+  shA[lid] = sum;
+  workgroupBarrier();
+  var stride = 128u;
+  while (stride > 0u) {
+    if (lid < stride) { shA[lid] += shA[lid + stride]; }
+    workgroupBarrier();
+    stride >>= 1u;
+  }
+  if (lid == 0u) { blockSums[wg.x] = shA[0]; }
 }
 
-// Dispatched with 2 workgroups: 0 = coarse, 1 = fine. Each lane owns a
-// contiguous run of block sums (fine: 2, coarse: <1).
+// Dispatched with 2 workgroups: 0 = coarse (32 blocks), 1 = fine (128 blocks).
 @compute @workgroup_size(256)
 fn scanBlocks(
   @builtin(local_invocation_index) lid: u32,
   @builtin(workgroup_id) wg: vec3u,
 ) {
   let s = spanOf(wg.x == 1u);
-  let per = (s.blocks + 255u) / 256u;
-  let base = lid * per;
-  var sum = 0u;
-  for (var k = 0u; k < per; k++) {
-    if (base + k < s.blocks) { sum += blockSums[s.block0 + base + k]; }
-  }
-  var run = wgInclusive(lid, sum) - sum;
-  for (var k = 0u; k < per; k++) {
-    if (base + k < s.blocks) {
-      let v = blockSums[s.block0 + base + k];
-      blockSums[s.block0 + base + k] = run;
-      run += v;
-    }
-  }
-  // The last lane's running total is the grid's total: the end sentinel.
-  if (lid == 255u) { gridData[s.start + s.cells] = run; }
+  let v = select(0u, blockSums[s.block0 + lid], lid < s.blocks);
+  let incl = wgInclusive(lid, v);
+  if (lid < s.blocks) { blockSums[s.block0 + lid] = incl - v; }
+  // The last lane's inclusive total is the grid's total: the end sentinel.
+  if (lid == 255u) { gridData[s.start + s.cells] = incl; }
 }
 
-// Dispatched with C_BLOCKS + F_BLOCKS workgroups.
+// Dispatched with C_BLOCKS + F_BLOCKS workgroups (4 cells per thread).
 @compute @workgroup_size(256)
 fn scanDown(
   @builtin(local_invocation_index) lid: u32,
   @builtin(workgroup_id) wg: vec3u,
 ) {
   let s = spanOf(wg.x >= C_BLOCKS);
-  let cell = (wg.x - s.block0) * 256u + lid;
-  let c = atomicLoad(&gridAtomics[s.count + cell]);
-  let start = blockSums[wg.x] + wgInclusive(lid, c) - c;
-  gridData[s.start + cell] = start;
-  atomicStore(&gridAtomics[s.cursor + cell], start);
+  let cell0 = (wg.x - s.block0) * 1024u + lid * 4u;
+  let r0 = atomicLoad(&gridAtomics[s.count + cell0]);
+  let r1 = atomicLoad(&gridAtomics[s.count + cell0 + 1u]);
+  let r2 = atomicLoad(&gridAtomics[s.count + cell0 + 2u]);
+  let r3 = atomicLoad(&gridAtomics[s.count + cell0 + 3u]);
+  let c0 = r0 & COUNT_MASK;
+  let c1 = r1 & COUNT_MASK;
+  let c2 = r2 & COUNT_MASK;
+  let c3 = r3 & COUNT_MASK;
+  let sum4 = c0 + c1 + c2 + c3;
+  let o0 = blockSums[wg.x] + wgInclusive(lid, sum4) - sum4;
+  let o1 = o0 + c0;
+  let o2 = o1 + c1;
+  let o3 = o2 + c2;
+  gridData[s.start + cell0] = o0 | (r0 & OUTER_BIT);
+  gridData[s.start + cell0 + 1u] = o1 | (r1 & OUTER_BIT);
+  gridData[s.start + cell0 + 2u] = o2 | (r2 & OUTER_BIT);
+  gridData[s.start + cell0 + 3u] = o3 | (r3 & OUTER_BIT);
+  atomicStore(&gridAtomics[s.cursor + cell0], o0);
+  atomicStore(&gridAtomics[s.cursor + cell0 + 1u], o1);
+  atomicStore(&gridAtomics[s.cursor + cell0 + 2u], o2);
+  atomicStore(&gridAtomics[s.cursor + cell0 + 3u], o3);
 }
 `;
 
@@ -360,7 +426,7 @@ export const WGSL_RESOLVE = /* wgsl */ `
 ${WGSL_COMMON}
 
 @group(0) @binding(0) var<uniform> U: array<vec4f, ${U_VEC4S}>;
-@group(0) @binding(1) var<storage, read> dynIn: array<Dyn>;
+@group(0) @binding(1) var<storage, read> hotIn: array<Hot>;
 @group(0) @binding(2) var<storage, read_write> events: array<Ev>;
 @group(0) @binding(3) var<storage, read> centroid: array<vec4f>;
 
@@ -375,7 +441,7 @@ fn resolveEvents(@builtin(global_invocation_id) gid: vec3u) {
   if (ev >= u32(U[1].w)) { return; }
   let E = events[ev];
   if (E.tag.z != 1u) { return; }
-  let lp = dynIn[E.tag.y].pe.xyz;
+  let lp = hotIn[E.tag.y].pe.xyz;
   events[ev].center = vec4f(lp, E.center.w);
   if (E.tag.x == EV_WANDER) {
     // Head roughly outward from the centroid, with some tangent wobble
@@ -413,9 +479,8 @@ export const WGSL_REDUCE = /* wgsl */ `
 ${WGSL_COMMON}
 
 @group(0) @binding(0) var<uniform> U: array<vec4f, ${U_VEC4S}>;
-@group(0) @binding(1) var<storage, read> dynOut: array<Dyn>;
-@group(0) @binding(2) var<storage, read> selfB: array<SelfState>;
-@group(0) @binding(3) var<storage, read_write> centroid: array<vec4f>;
+@group(0) @binding(1) var<storage, read> hotOut: array<Hot>;
+@group(0) @binding(2) var<storage, read_write> centroid: array<vec4f>;
 
 var<workgroup> wsumA: array<vec4f, 256>;
 var<workgroup> wsumB: array<vec4f, 256>;
@@ -433,15 +498,14 @@ fn reducePass1(
   var k = wg.x * 256u + lid;
   loop {
     if (k >= n) { break; }
-    let d = dynOut[k];
-    let s = selfB[k];
+    let h = hotOut[k];
     var spread = 0.0;
-    if (flagsMode(s.s2.w) == FLOCK) {
-      accA += vec4f(d.pe.xyz, 1.0);
-      let r = d.pe.xyz - cen;
+    if (flagsMode(h.flagsCrowd) == FLOCK) {
+      accA += vec4f(h.pe.xyz, 1.0);
+      let r = h.pe.xyz - cen;
       spread = dot(r, r);
     }
-    accB += vec4f(length(d.vf.xyz), select(0.0, 1.0, s.s1.x >= 0.8), spread, d.vf.w);
+    accB += vec4f(length(h.vf.xyz), select(0.0, 1.0, h.gsfc.x >= 0.8), spread, h.vf.w);
     k += 64u * 256u;
   }
   wsumA[lid] = accA;
@@ -500,16 +564,19 @@ export const WGSL_SIM = /* wgsl */ `
 ${WGSL_COMMON}
 
 @group(0) @binding(0) var<uniform> U: array<vec4f, ${U_VEC4S}>;
-@group(0) @binding(1) var<storage, read> dynIn: array<Dyn>;
-@group(0) @binding(2) var<storage, read_write> dynOut: array<Dyn>;
-@group(0) @binding(3) var<storage, read_write> selfB: array<SelfState>;
-@group(0) @binding(4) var<storage, read> stat: array<Stat>;
+@group(0) @binding(1) var<storage, read> hotIn: array<Hot>;
+@group(0) @binding(2) var<storage, read_write> hotOut: array<Hot>;
+@group(0) @binding(3) var<storage, read> coldIn: array<Cold>;
+@group(0) @binding(4) var<storage, read_write> coldOut: array<Cold>;
 @group(0) @binding(5) var<storage, read> gridData: array<u32>;
-@group(0) @binding(6) var<storage, read> events: array<Ev>;
+@group(0) @binding(6) var<uniform> events: array<Ev, ${GPU_TUNING.maxEvents}>;
 @group(0) @binding(7) var<storage, read> centroid: array<vec4f>;
-// The lure's counters: [0] fish recruited by the current click (reset per
-// click), [2] fish curious this frame (reset per frame, read back).
+// Counters: [0] lure recruited, [2] lure curious count, [4..5] turn leader slot per parity.
 @group(0) @binding(8) var<storage, read_write> lureCount: array<atomic<u32>>;
+@group(0) @binding(9) var<storage, read> gridPos: array<vec4f>;
+
+const WG: u32 = ${GPU_TUNING.workgroupSize}u;
+var<workgroup> wgPicked: array<u32, ${GPU_TUNING.workgroupSize * TUNING.maxNeighbors}>;
 
 const LURE_STANDOFF: f32 = ${GPU_TUNING.lureStandoff};
 const LURE_SPEED: f32 = ${GPU_TUNING.lureSpeed};
@@ -523,8 +590,6 @@ const SPARK_DART: f32 = ${GPU_TUNING.sparkDart};
 // pulseSign of a spark flash: it neither spreads nor pushes a bubble.
 const SPARK_SIGN: f32 = 2.0;
 
-const OFFS = array<vec3i, 27>(${offsets27()});
-
 fn rnd(i: u32, salt: u32) -> f32 {
   let frame = u32(U[0].z);
   return f32(pcg(i + pcg(salt + pcg(frame)))) * 2.3283064365386963e-10;
@@ -536,9 +601,21 @@ fn fishHash(i: u32, salt: u32) -> f32 {
 }
 
 fn clampLen(v: vec3f, m: f32) -> vec3f {
-  let l = length(v);
-  if (l > m) { return v * (m / l); }
+  let l2 = dot(v, v);
+  if (l2 > m * m) { return v * (m * inverseSqrt(l2)); }
   return v;
+}
+
+// Exact non-wrapping count for a fine cell when either the query fish or any
+// cell member lies outside the 64×64×32 bijective box. Real 3×3×3 neighbors
+// are < 2 fine cells away on every axis; wrapped aliases are >= 30 cells away.
+fn exactFineCellCount(fs: u32, fe: u32, pos: vec3f) -> f32 {
+  var cnt = 0u;
+  let tol = vec3f(FINE_CELL_SZ * 4.0);
+  for (var k = fs; k < fe; k++) {
+    if (all(abs(gridPos[k].xyz - pos) < tol)) { cnt++; }
+  }
+  return f32(cnt);
 }
 
 // Body-shape anisotropy: soften the pull along the school's heading and
@@ -587,72 +664,35 @@ fn tryIgnite(
 }
 
 @compute @workgroup_size(${GPU_TUNING.workgroupSize})
-fn simStep(@builtin(global_invocation_id) gid: vec3u) {
+fn simStep(
+  @builtin(global_invocation_id) gid: vec3u,
+  @builtin(local_invocation_index) lid: u32,
+) {
   let n = u32(U[0].w);
   if (gid.x >= n) { return; }
-  let i = gridData[CE_OFF + gid.x];
+  // Walk in fine-grid order so every SIMD group processes co-located fish
+  // sharing the same fine and coarse cell neighborhoods.
+  let i = bitcast<u32>(gridPos[gid.x].w);
+  let gridCap = u32(U[4].w);
 
-  // ---- Uniform unpack (slot map in wgsl-sim.ts header) ----
+  // ---- Early uniforms needed before/during the neighbor & fine loops ----
   let dt = U[0].x;
-  let timeT = U[0].y;
   let head = U[1].xyz;
   let eventCount = u32(U[1].w);
-  let dirAlign = U[2].x;
-  let dirCoh = U[2].y;
-  let driveW = U[2].z;
-  let dirSpeed = U[2].w;
-  let millF = U[3].x;
-  let gaitRate = U[3].y;
-  let breatheR = U[3].z;
-  let farR = U[3].w;
-  let roam = U[4].xyz;
   let pointerOn = U[5].w > 0.5;
   let lead = U[6].xyz;
   let pvm = U[6].w;
   let vhat = U[7].xyz;
   let mouseR = U[7].w;
-  let splashBoost = U[8].x;
-  let igniteRate = U[8].y;
   let perception = U[8].z;
   let invCell = U[8].w;
   let sepR = U[9].x;
-  let arriveR = U[9].y;
-  let cohesionW = U[9].z;
-  let alignmentW = U[9].w;
   let separationW = U[10].x;
-  let maxSpeedBase = U[10].y;
-  let dragF = U[10].z;
-  let energyDecay = U[10].w;
   let fearDecayF = U[11].x;
   let fearSpreadDt = U[11].y;
-  let glowK = U[11].z;
   let transmission = U[11].w;
-  let refractoryP = U[12].x;
   let kickP = U[12].y;
-  let flowStrength = U[12].z;
-  let ft = U[12].w;
-  let kx = U[13].x;
-  let ky = U[13].y;
-  let kz = U[13].z;
-  let swirl = U[13].w;
-  let jitterP = U[14].x;
-  let wanderPull = U[14].y;
-  let returnPull = U[14].z;
-  let repelForce = U[14].w;
-  let fleeForce = U[15].x;
-  let regroup = U[15].y;
-  let containRadius = U[15].z;
-  let gaitP = U[15].w;
-  let dirSep = U[16].x;
-  let shape = U[16].y;
   let bite = U[16].z;
-  let flight = U[16].w;
-  let rally = U[17].x;
-  let herd = U[17].y;
-  let herdGain = U[17].z;
-  let evade = U[17].w;
-  let evadeCen = U[18].xyz;
-  let sheet = U[18].w;
   let turnOld = U[20].xyz;
   let turnR = U[20].w;
   let turnIdx = u32(U[21].x);
@@ -662,43 +702,40 @@ fn simStep(@builtin(global_invocation_id) gid: vec3u) {
   let lureInterest = U[19].w;
   let lureWaveR = U[21].z;
   let lureTarget = U[21].w;
-  // Lookers come slowly after one click, faster the more clicks follow.
-  let lureSpd = mix(LURE_SPEED_START, LURE_SPEED,
-    smoothstep(${GPU_TUNING.lureGain}, LURE_FAST_AT, lureInterest));
   let perception2 = perception * perception;
-  let cen = centroid[0].xyz;
-  // The center the herd/rally/regroup drives aim for: with evade on, the
-  // host shifts it off a parked predator so the school pulls away from the
-  // threat instead of into it (that pull is what built the static shell).
-  let herdCen = select(cen, evadeCen, evade > 0.001);
 
-  // ---- Load state ----
-  let dIn = dynIn[i];
-  var pos = dIn.pe.xyz;
-  var energy = dIn.pe.w;
-  var vel = dIn.vf.xyz;
-  var fear = dIn.vf.w;
-  var pulse = dIn.pu.xyz;
-  var pulseSign = dIn.pu.w;
-  let sf = selfB[i];
-  var glow = sf.s1.x;
-  var refract = sf.s1.y;
-  var gaitClock = sf.s1.z;
-  var modeTimer = sf.s1.w;
-  var wanderDir = sf.s2.xyz;
-  var mode = flagsMode(sf.s2.w);
-  var fired = flagsFired(sf.s2.w);
-  let st = stat[i];
-  let spdF = st.traits.x;
-  let social = st.traits.y;
-  let seed = st.traits.z;
+  // ---- Load state (colorSize is read at write-back to save 4 live registers) ----
+  let hIn = hotIn[i];
+  let cIn = coldIn[i];
+  var pos = hIn.pe.xyz;
+  var energy = hIn.pe.w;
+  var vel = hIn.vf.xyz;
+  var fear = hIn.vf.w;
+  var glow = hIn.gsfc.x;
+  let seed = hIn.gsfc.y;
+  var mode = flagsMode(hIn.flagsCrowd);
+  var fired = flagsFired(hIn.flagsCrowd);
+  let origId = hIn.origId;
+  var pulse = cIn.pu.xyz;
+  var pulseSign = cIn.pu.w;
+  var refract = cIn.sim1.x;
+  var gaitClock = cIn.sim1.y;
+  var modeTimer = cIn.sim1.z;
+  let spdF = cIn.sim1.w;
+  var wanderDir = cIn.wanderSoc.xyz;
+  let social = cIn.wanderSoc.w;
 
   // The original wave follows one fish. Swimming uses a delay fixed at
   // the start of the bend, below, so a fish cannot cross the front twice.
   var myHead = head;
   if (!swim && turnOn) {
-    let tc = dynIn[turnIdx].pe.xyz;
-    if (distance(pos, tc) > turnR) { myHead = turnOld; }
+    let parity = u32(U[24].w);
+    let turnSlot = atomicLoad(&lureCount[4u + parity]);
+    if (turnSlot < n) {
+      let tc = hotIn[turnSlot].pe.xyz;
+      if (distance(pos, tc) > turnR) { myHead = turnOld; }
+      if (i == turnSlot) { atomicStore(&lureCount[5u - parity], gid.x); }
+    }
   }
 
   // ---- Host events (burst / startle / vanguard / wander / scatter /
@@ -729,13 +766,13 @@ fn simStep(@builtin(global_invocation_id) gid: vec3u) {
         let dd = pos - E.center.xyz;
         let d = length(dd);
         // Ragged pocket (see the vanguard note).
-        let rs = 3.4 * (0.6 + 0.8 * rnd(i, salt + 7u));
+        let rs = 3.4 * (0.6 + 0.8 * rnd(origId, salt + 7u));
         if (d <= rs) {
           let f = 0.25 + 0.75 * (1.0 - d / rs);
           fear = max(fear, f);
           glow = max(glow, f * 0.8);
-          if (d < 1.8 && rnd(i, salt) < 0.5) {
-            tryIgnite(i, salt + 1u, false, E.center.xyz, 1.0, pos, kickP,
+          if (d < 1.8 && rnd(origId, salt) < 0.5) {
+            tryIgnite(origId, salt + 1u, false, E.center.xyz, 1.0, pos, kickP,
               &energy, &fired, &refract, &pulse, &pulseSign, &vel, &glow);
           }
         }
@@ -756,14 +793,14 @@ fn simStep(@builtin(global_invocation_id) gid: vec3u) {
         // falloff. A hard 3.5 u sphere darting and glowing together read
         // as "a perfect circle turning" once the school became a sheet.
         let dd = pos - E.center.xyz;
-        let rv = 3.5 * (0.55 + 0.9 * rnd(i, salt + 7u));
+        let rv = 3.5 * (0.55 + 0.9 * rnd(origId, salt + 7u));
         let dv = length(dd);
         if (dv <= rv) {
           let w = 1.0 - dv / rv;
           // The pocket leads rather than flashes: a firmer dart onto the NEW
           // heading (head, not myHead: the wave front starts at radius 0, so
           // these fish would otherwise still read the old one) and no glow.
-          let dart = (1.9 + rnd(i, salt) * 1.0) * (0.4 + 0.6 * w);
+          let dart = (1.9 + rnd(origId, salt) * 1.0) * (0.4 + 0.6 * w);
           vel += vec3f(head.x * dart, head.y * dart, head.z * dart * 0.6);
           gaitClock = 0.0;
         }
@@ -776,13 +813,13 @@ fn simStep(@builtin(global_invocation_id) gid: vec3u) {
           // 0 = the reference's 2.8.
           let rr = select(2.8, E.misc.z, E.misc.z > 0.0);
           if ((dot(dd, dd) <= rr * rr || leader)
-              && (leader || rnd(i, salt) < E.misc.y)) {
+              && (leader || rnd(origId, salt) < E.misc.y)) {
             mode = WANDER;
-            modeTimer = E.misc.x * (0.85 + rnd(i, salt + 1u) * 0.3);
+            modeTimer = E.misc.x * (0.85 + rnd(origId, salt + 1u) * 0.3);
             let w = vec3f(
-              E.dir.x + (rnd(i, salt + 2u) - 0.5) * 0.35,
-              E.dir.y + (rnd(i, salt + 3u) - 0.5) * 0.35,
-              E.dir.z + (rnd(i, salt + 4u) - 0.5) * 0.35,
+              E.dir.x + (rnd(origId, salt + 2u) - 0.5) * 0.35,
+              E.dir.y + (rnd(origId, salt + 3u) - 0.5) * 0.35,
+              E.dir.z + (rnd(origId, salt + 4u) - 0.5) * 0.35,
             );
             wanderDir = w / max(length(w), 1e-6);
           }
@@ -790,29 +827,29 @@ fn simStep(@builtin(global_invocation_id) gid: vec3u) {
       }
       case EV_SCATTER: {
         let d = max(0.5, length(pos));
-        let jx = (rnd(i, salt) - 0.5) * 0.8;
-        let jy = (rnd(i, salt + 1u) - 0.5) * 0.8;
-        let jz = (rnd(i, salt + 2u) - 0.5) * 0.8;
-        let s = 5.0 + rnd(i, salt + 3u) * 7.0;
+        let jx = (rnd(origId, salt) - 0.5) * 0.8;
+        let jy = (rnd(origId, salt + 1u) - 0.5) * 0.8;
+        let jz = (rnd(origId, salt + 2u) - 0.5) * 0.8;
+        let s = 5.0 + rnd(origId, salt + 3u) * 7.0;
         vel += vec3f(
           (pos.x / d + jx) * s,
           (pos.y / d + jy) * s,
           (pos.z / d + jz) * s * 0.6,
         );
-        if (rnd(i, salt + 4u) < 0.35) {
+        if (rnd(origId, salt + 4u) < 0.35) {
           mode = WANDER;
-          modeTimer = 2.0 + rnd(i, salt + 5u) * 2.5;
+          modeTimer = 2.0 + rnd(origId, salt + 5u) * 2.5;
           wanderDir = vec3f(pos.x / d + jx, pos.y / d + jy, (pos.z / d + jz) * 0.5);
         }
         // Absolute seed count → fraction of the school (HANDOFF §5).
-        if (rnd(i, salt + 6u) < SCATTER_IGNITE_FRAC) {
-          tryIgnite(i, salt + 7u, true, pos, 1.0, pos, kickP,
+        if (rnd(origId, salt + 6u) < SCATTER_IGNITE_FRAC) {
+          tryIgnite(origId, salt + 7u, true, pos, 1.0, pos, kickP,
             &energy, &fired, &refract, &pulse, &pulseSign, &vel, &glow);
         }
       }
       case EV_IGNITE: {
         if (i == E.tag.y) {
-          tryIgnite(i, salt, false, pos, E.dir.w, pos, kickP,
+          tryIgnite(origId, salt, false, pos, E.dir.w, pos, kickP,
             &energy, &fired, &refract, &pulse, &pulseSign, &vel, &glow);
         }
       }
@@ -848,8 +885,8 @@ fn simStep(@builtin(global_invocation_id) gid: vec3u) {
             );
             fear = max(fear, 0.35 + 0.65 * fall);
             glow = max(glow, 0.5 + 0.5 * fall);
-            if (rnd(i, salt) < 0.35 * fall + 0.08) {
-              tryIgnite(i, salt + 1u, false, E.center.xyz, 1.0, pos, kickP,
+            if (rnd(origId, salt) < 0.35 * fall + 0.08) {
+              tryIgnite(origId, salt + 1u, false, E.center.xyz, 1.0, pos, kickP,
                 &energy, &fired, &refract, &pulse, &pulseSign, &vel, &glow);
             }
           }
@@ -860,7 +897,7 @@ fn simStep(@builtin(global_invocation_id) gid: vec3u) {
         // contagion carries the shiver on; no ignition, energy or glow, so
         // movement comes before (and here without) light.
         // Ragged pocket (see the vanguard note): jittered radius per fish.
-        let r = E.misc.y * perception * (0.6 + 0.8 * rnd(i, salt + 7u));
+        let r = E.misc.y * perception * (0.6 + 0.8 * rnd(origId, salt + 7u));
         let dd = pos - E.center.xyz;
         let d = length(dd);
         if (d < r) {
@@ -891,13 +928,15 @@ fn simStep(@builtin(global_invocation_id) gid: vec3u) {
   // ---- The lure: the click's notice wave makes a few fish curious ----
   // Each fish's threshold is static, so the same fish stay curious while
   // the interest holds and drop out one by one as it fades.
-  let lureThr = 0.06 + 0.6 * fishHash(i, 11u);
-  if (lureWaveR >= 0.0 && mode == FLOCK && fear < 0.1 && lureInterest > lureThr) {
-    let dl = pos - lureP;
-    if (dot(dl, dl) < lureWaveR * lureWaveR && rnd(i, 90u) < U[24].y
-        && atomicLoad(&lureCount[0]) < u32(lureTarget)) {
-      if (atomicAdd(&lureCount[0], 1u) < u32(lureTarget)) {
-        mode = LURE;
+  if (lureWaveR >= 0.0 && mode == FLOCK && fear < 0.1) {
+    let lureThr = 0.06 + 0.6 * fishHash(origId, 11u);
+    if (lureInterest > lureThr) {
+      let dl = pos - lureP;
+      if (dot(dl, dl) < lureWaveR * lureWaveR && rnd(origId, 90u) < U[24].y
+          && atomicLoad(&lureCount[0]) < u32(lureTarget)) {
+        if (atomicAdd(&lureCount[0], 1u) < u32(lureTarget)) {
+          mode = LURE;
+        }
       }
     }
   }
@@ -908,7 +947,7 @@ fn simStep(@builtin(global_invocation_id) gid: vec3u) {
   if (sparkR > 0.0 && !fired && refract <= 0.0 && energy < CONTAGIOUS_ABOVE) {
     let ds = pos - U[22].xyz;
     let dsS = vec3f(ds.x, ds.y, ds.z * 0.45);
-    if (dot(dsS, dsS) < sparkR * sparkR && rnd(i, 91u) < U[24].x) {
+    if (dot(dsS, dsS) < sparkR * sparkR && rnd(origId, 91u) < U[24].x) {
       energy = 1.0;
       fired = true;
       pulse = U[22].xyz;
@@ -928,131 +967,154 @@ fn simStep(@builtin(global_invocation_id) gid: vec3u) {
   var alnWeight = 0.0;
   // A moving fish follows its near neighbors ahead most closely. A
   // resting fish listens all around. Separation and alarm stay omnidirectional.
-  let forward = vel / max(length(vel), 0.8);
+  var velLen = length(vel);
+  let forward = vel / max(velLen, 0.8);
   var found = 0u;
   var contagion = 0.0;
   var bestJ = -1;
   var bestW = 0.0;
   var maxFear = 0.0;
 
-  let cx = cellCoord(pos.x, invCell);
-  let cy = cellCoord(pos.y, invCell);
-  let cz = cellCoord(pos.z, invCell);
-  let rot = pcg(i ^ pcg(u32(U[0].z) * 2654435761u));
+  let pScaled = pos * invCell;
+  let cBase = floor(pScaled);
+  let cRaw = vec3i(cBase) + (D / 2);
+  let cx = clamp(cRaw.x, 0, D - 1);
+  let cy = clamp(cRaw.y, 0, D - 1);
+  let cz = clamp(cRaw.z, 0, D - 1);
+  let gxLo = u32(max(cx - 1, 0));
+  let gxHi = u32(min(cx + 1, D - 1));
+  let gyLo = max(cy - 1, 0);
+  let gyHi = min(cy + 1, D - 1);
+  let gzLo = max(cz - 1, 0);
+  let gzHi = min(cz + 1, D - 1);
 
-  // Stratified fair sweep over the 27-cell neighborhood. Each cell gets a
-  // candidate quota proportional to its population (dithered by a per-cell
-  // hash so the expectation is exact) from a hashed in-cell start, so every
-  // fish in the block is equally likely to be examined. The first sweep
-  // let the first cell with in-range fish fill all 16 slots: an average
-  // over *cells*, not fish, which made the cohesion target depend on where
-  // a fish sat in its cell (±10% density modulation, sheets along the grid
-  // planes). Quotas fixed that but the walk still stopped at the 16th
-  // accept, so cells early in the walk were favored whenever more than 16
-  // candidates were in range (94% of fish in olle-work's sheet; ~27 in
-  // range): a uniform pull of ~0.18 u toward -x/-y/-z and a ±3% slope in
-  // the within-cell density. So every candidate is examined and the 16
-  // accepts are a reservoir sample of all the in-range ones, as on the
-  // CPU engine. Deliberately NO own-cell priority: any position-quantized
-  // sampling bias is static in space and compounds — an earlier own-cell
-  // quota accreted the school into visible sheets within a minute.
-  // Close-range personal space is handled exhaustively by the fine
-  // collision grid below, so flocking keeps the reference's 16-accept cap.
+  // Stratified fair sweep over the 27-cell neighborhood (9 contiguous X rows).
+  // Exact 3D sphere-AABB culling skips ~24% of cells that cannot intersect the
+  // perception sphere while preserving the exact sampling probability per fish.
   var total = 0u;
-  for (var oi = 0u; oi < 27u; oi++) {
-    let o = OFFS[oi];
-    let gx = cx + o.x;
-    let gy = cy + o.y;
-    let gz = cz + o.z;
-    if (gx < 0 || gx >= D || gy < 0 || gy >= D || gz < 0 || gz >= D) {
-      continue;
+  for (var gz = gzLo; gz <= gzHi; gz++) {
+    let zOff = CS_OFF + u32(gz) * D2;
+    for (var gy = gyLo; gy <= gyHi; gy++) {
+      let row = zOff + u32(gy) * u32(D);
+      total += gridData[row + gxHi + 1u] - gridData[row + gxLo];
     }
-    let cell = u32(gx) + u32(gy) * u32(D) + u32(gz) * D2;
-    total += gridData[CS_OFF + cell + 1u] - gridData[CS_OFF + cell];
   }
-  var picked: array<u32, MAX_NEIGHBORS>;
   var inRange = 0u;
   if (total > 0u) {
+    let inBounds = all(cRaw == vec3i(cx, cy, cz));
+    let cfr = clamp(pScaled - cBase, vec3f(0.0), vec3f(1.0));
+    let cNeg = select(vec3f(0.0), cfr * cfr, inBounds);
+    let cPos = select(vec3f(0.0), (vec3f(1.0) - cfr) * (vec3f(1.0) - cfr), inBounds);
+
+    // Coherent candidate window per 32-lane SIMD group (co-located in the fine
+    // grid): all 32 lanes read the same contiguous coarse slices in lockstep
+    // (1 L1 broadcast instead of 32 scattered gathers), while each fish still
+    // runs an independent origId-seeded reservoir over the in-range candidates.
+    let frameHash = pcg(u32(U[0].z) * 2654435761u);
+    let sgRot = pcg((gid.x >> 5u) ^ frameHash);
     let candScale = f32(SAMPLE_CAND) / f32(total);
-    var rs = pcg(rot + 0x9e3779b9u);
-    for (var oi = 0u; oi < 27u; oi++) {
-      let o = OFFS[oi];
-      let gx = cx + o.x;
-      let gy = cy + o.y;
-      let gz = cz + o.z;
-      if (gx < 0 || gx >= D || gy < 0 || gy >= D || gz < 0 || gz >= D) {
-        continue;
-      }
-      let cell = u32(gx) + u32(gy) * u32(D) + u32(gz) * D2;
-      let start = gridData[CS_OFF + cell];
-      let cnt = gridData[CS_OFF + cell + 1u] - start;
-      if (cnt == 0u) { continue; }
-      let h = pcg(rot ^ cell);
-      // Top 24 bits only: an f32 of the full u32 can round up to exactly 1.0.
-      let dither = f32(pcg(h) >> 8u) * (1.0 / 16777216.0);
-      let quota = min(cnt, u32(floor(f32(cnt) * candScale + dither)));
-      // A wrapping counter, not (off + e) % cnt: an integer divide per
-      // candidate was ~10% of the kernel.
-      var slot = h % cnt;
-      for (var e = 0u; e < quota; e++) {
-        let j = gridData[CE_OFF + start + slot];
-        slot += 1u;
-        if (slot == cnt) { slot = 0u; }
-        if (j == i) { continue; }
-        let d3 = dynIn[j].pe.xyz - pos;
-        if (dot(d3, d3) > perception2) { continue; }
-        if (inRange < MAX_NEIGHBORS) {
-          picked[inRange] = j;
-        } else {
-          rs = pcg(rs);
-          let r = rs % (inRange + 1u);
-          if (r < MAX_NEIGHBORS) { picked[r] = j; }
+    let takeAll = total <= SAMPLE_CAND;
+    var rs = pcg((origId ^ frameHash) + 0x9e3779b9u) | 1u;
+    for (var gz = gzLo; gz <= gzHi; gz++) {
+      let dz2 = select(select(cPos.z, cNeg.z, gz < cz), 0.0, gz == cz);
+      let zOff = u32(gz) * D2;
+      for (var gy = gyLo; gy <= gyHi; gy++) {
+        let dy2 = select(select(cPos.y, cNeg.y, gy < cy), 0.0, gy == cy);
+        let dyz2 = dz2 + dy2;
+        if (dyz2 >= 1.0) { continue; }
+        let rem2 = 1.0 - dyz2;
+        let cGxLo = select(u32(cx), gxLo, cNeg.x < rem2);
+        let cGxHi = select(u32(cx), gxHi, cPos.x < rem2);
+        let rowOff = zOff + u32(gy) * u32(D);
+        let rowStart = gridData[CS_OFF + rowOff + cGxLo];
+        let rowEnd = gridData[CS_OFF + rowOff + cGxHi + 1u];
+        if (rowStart == rowEnd) { continue; }
+        var start = rowStart;
+        for (var gx = cGxLo; gx <= cGxHi; gx++) {
+          let cell = rowOff + gx;
+          let end = gridData[CS_OFF + cell + 1u];
+          let cnt = end - start;
+          if (cnt == 0u) { continue; }
+          var quota = cnt;
+          var slot = 0u;
+          if (!takeAll) {
+            let h = pcg(sgRot ^ cell);
+            // Top 24 bits only: an f32 of the full u32 can round up to exactly 1.0.
+            let dither = f32(h >> 8u) * (1.0 / 16777216.0);
+            quota = min(cnt, u32(floor(f32(cnt) * candScale + dither)));
+            let h2 = h * 2654435761u;
+            slot = min(cnt - 1u, u32(f32(h2 >> 8u) * (1.0 / 16777216.0) * f32(cnt)));
+          }
+          let firstRun = min(quota, cnt - slot);
+          var pIdx = start + slot;
+          var rem = quota;
+          for (var passIdx = 0u; passIdx < 2u; passIdx++) {
+            let runLen = select(rem, firstRun, passIdx == 0u);
+            for (var e = 0u; e < runLen; e++) {
+              let s = pIdx + e;
+              let d3 = gridPos[gridCap + s].xyz - pos;
+              let d2 = dot(d3, d3);
+              if (d2 > perception2) { continue; }
+              if (d2 == 0.0 && gridData[CE_OFF + s] == i) { continue; }
+              if (inRange < MAX_NEIGHBORS) {
+                wgPicked[inRange * WG + lid] = s;
+              } else {
+                rs ^= rs << 13u;
+                rs ^= rs >> 17u;
+                rs ^= rs << 5u;
+                let r = u32(f32(rs >> 8u) * (1.0 / 16777216.0) * f32(inRange + 1u));
+                if (r < MAX_NEIGHBORS) { wgPicked[r * WG + lid] = s; }
+              }
+              inRange++;
+            }
+            rem -= runLen;
+            if (rem == 0u) { break; }
+            pIdx = start;
+          }
+          start = end;
         }
-        inRange++;
       }
     }
   }
-  // While a lure is out, the school and its curious fish don't flock with
-  // each other: a few informed fish otherwise lead the whole body
-  // (measured: 10 clicks drew the school 3-4 u toward the cursor), and the
-  // school held the curious back to a crawl. Reads another fish's mode
-  // from selfB, which this pass also writes; a fish changing mode this
-  // frame may read either value, both of them valid. Uniform branch - free
-  // with no lure.
   let shunLured = lureInterest > 0.0 && (mode == FLOCK || mode == LURE);
   let iLured = mode == LURE;
-  for (var k = 0u; k < min(inRange, MAX_NEIGHBORS); k++) {
-    let j = picked[k];
-    let jd = dynIn[j];
-    let d3 = jd.pe.xyz - pos;
-    let dist = max(length(d3), 1e-4);
+  let invSepR = 1.0 / sepR;
+  let invPerc = invCell;
+  let accN = min(inRange, MAX_NEIGHBORS);
+  for (var k = 0u; k < accN; k++) {
+    let s = wgPicked[k * WG + lid];
+    let jpe = gridPos[gridCap + s];
+    let jvf = gridPos[2u * gridCap + s];
+    let d3 = jpe.xyz - pos;
+    let d2 = dot(d3, d3);
+    let invD = inverseSqrt(max(d2, 1e-8));
+    let dist = max(d2 * invD, 1e-4);
     if (dist < sepR) {
-      let w = 1.0 - dist / sepR;
-      sep -= d3 * (w * w / dist);
+      let w = 1.0 - dist * invSepR;
+      sep -= d3 * (w * w * invD);
     }
-    if (!shunLured || (flagsMode(selfB[j].s2.w) == LURE) == iLured) {
-      coh += jd.pe.xyz;
+    var acceptFlock = true;
+    if (shunLured) {
+      let j = gridData[CE_OFF + s];
+      acceptFlock = (flagsMode(hotIn[j].flagsCrowd) == LURE) == iLured;
+    }
+    if (acceptFlock) {
+      coh += jpe.xyz;
       var attention = 1.0;
       if (swim) {
-        attention = (1.0 + 0.8 * dot(forward, d3) / dist) * (1.0 - 0.65 * dist / perception);
+        attention = (1.0 + 0.8 * dot(forward, d3) * invD) * (1.0 - 0.65 * dist * invPerc);
       }
-      aln += jd.vf.xyz * attention;
+      aln += jvf.xyz * attention;
       alnWeight += attention;
       found++;
     }
 
-    if (jd.pe.w > CONTAGIOUS_ABOVE) {
-      // Contagion is weighted by the source's remaining heat (v3 counted
-      // every lit neighbor at full strength). At 20× density a lit fish
-      // is a "spark carrier": the radial kick flies it a full perception
-      // radius while still contagious, and with fuel everywhere the burn
-      // never starves (HANDOFF §5). Fresh flashes ignite at full
-      // strength; aging carriers fade — the click wavefront survives,
-      // the wandering smolder does not.
-      let srcHeat = (jd.pe.w - CONTAGIOUS_ABOVE) / (1.0 - CONTAGIOUS_ABOVE);
-      let w = (1.0 - dist / perception) * srcHeat;
+    if (jpe.w > CONTAGIOUS_ABOVE) {
+      let j = gridData[CE_OFF + s];
       // Spark flashes stay single: they light nobody.
-      if (jd.pu.w < 1.5) {
+      if (coldIn[j].pu.w < 1.5) {
+        let srcHeat = (jpe.w - CONTAGIOUS_ABOVE) * (1.0 / (1.0 - CONTAGIOUS_ABOVE));
+        let w = (1.0 - dist * invPerc) * srcHeat;
         contagion += w;
         if (w > bestW) {
           bestW = w;
@@ -1060,42 +1122,7 @@ fn simStep(@builtin(global_invocation_id) gid: vec3u) {
         }
       }
     }
-    maxFear = max(maxFear, jd.vf.w);
-  }
-
-  // ---- Fine collision grid: continuous close-range personal space ----
-  // Every real overlap is seen every frame, from both sides — the
-  // continuous response the reference got from scanning all neighbors,
-  // which no probabilistic sampling reproduces at this density (sampled
-  // kicks break pairs, alignment re-syncs them, overlap re-accumulates).
-  {
-    let range = min(sepR * PAIR_RANGE, FINE_CELL_SZ);
-    let range2 = range * range;
-    let fc = fineCoord(pos);
-    let feOff = u32(U[4].w);
-    for (var oz = -1; oz <= 1; oz++) {
-      for (var oy = -1; oy <= 1; oy++) {
-        for (var ox = -1; ox <= 1; ox++) {
-          let g = fc + vec3i(ox, oy, oz);
-          let fcell = fineIndex(g);
-          let fs = gridData[FS_OFF + fcell];
-          let fcnt = gridData[FS_OFF + fcell + 1u] - fs;
-          for (var k = 0u; k < fcnt; k++) {
-            let j = gridData[feOff + fs + k];
-            if (j == i) { continue; }
-            let pj = dynIn[j].pe.xyz;
-            let d3 = pj - pos;
-            let d2 = dot(d3, d3);
-            if (d2 >= range2) { continue; }
-            // A fish from another cell that shares this bucket: in range, it
-            // is in one of the 27 cells and pushes once, from its own.
-            if (any(fineCoord(pj) != g)) { continue; }
-            let dist = max(sqrt(d2), 1e-4);
-            hardPush -= (d3 / dist) * ((1.0 - dist / range) * PAIR_PUSH);
-          }
-        }
-      }
-    }
+    maxFear = max(maxFear, jvf.w);
   }
 
   // ---- Excitable medium: catch fire from glowing neighbors ----
@@ -1103,11 +1130,12 @@ fn simStep(@builtin(global_invocation_id) gid: vec3u) {
   if (contagion > 0.0 && bestJ >= 0 && !fired && refract <= 0.0
       && energy < CONTAGIOUS_ABOVE) {
     let p = 1.0 - exp(-contagion * transmission * dt);
-    if (rnd(i, 40u) < p) {
+    if (rnd(origId, 40u) < p) {
       // Inherit the igniter's epicenter — the cascade stays one bubble.
-      let bp = dynIn[u32(bestJ)].pu;
-      tryIgnite(i, 41u, false, bp.xyz, bp.w, pos, kickP,
+      let bp = coldIn[u32(bestJ)].pu;
+      tryIgnite(origId, 41u, false, bp.xyz, bp.w, pos, kickP,
         &energy, &fired, &refract, &pulse, &pulseSign, &vel, &glow);
+      velLen = length(vel);
     }
   }
 
@@ -1119,13 +1147,6 @@ fn simStep(@builtin(global_invocation_id) gid: vec3u) {
   if (fearI < 0.005) { fearI = 0.0; }
 
   // Predator proximity, depth-squashed, measured against the lead point.
-  // The danger zone is a hunter's: at rest it's the reference's sphere, at
-  // speed it stretches into a lunge along the heading and narrows at the
-  // flanks (a wedge). Behind-reach is untouched — dropping aft into the
-  // wake is the fountain's escape and must stay safe. uNorm is the
-  // dimensionless "how deep into the danger zone" (1 = boundary).
-  // Lured fish came to look at a resting cursor; one that has moved off
-  // the click scares them.
   let predOn = pointerOn && !(mode == LURE && U[23].y > 0.5);
   var pd = vec3f(0.0);
   var pdist = 1e9;
@@ -1134,19 +1155,10 @@ fn simStep(@builtin(global_invocation_id) gid: vec3u) {
     pd = pos - lead;
     let pdS = vec3f(pd.x, pd.y, pd.z * 0.45);
     pdist = max(length(pdS), 1e-4);
-    // Each fish has its own zone radius, so the hollow is never a clean
-    // circle (in a sheet a shared radius with a crisp bite drew one): a
-    // per-fish jitter (0.75-1.25x, static per fish) and an upstream
-    // stretch - a fish swimming toward the predator shies off up to 60%
-    // earlier, one swimming away lets it come closer. A vacuole in a real
-    // school is a teardrop against the flow, not a sphere.
-    let spd0 = length(vel);
-    let toward = select(0.0, max(0.0, dot(vel / max(spd0, 1e-4), -pd / pdist)), spd0 > 0.2);
+    let toward = select(0.0, max(0.0, dot(vel / max(velLen, 1e-4), -pd / pdist)), velLen > 0.2);
     let rFish = mouseR * (0.75 + 0.5 * seed) * (1.0 + 0.6 * toward);
     uNorm = pdist / rFish;
     let s01 = min(1.0, pvm / WEDGE_SPEED_REF);
-    // Constant-folds away when both wedge dials are 0 (the shipped state:
-    // the owner reverted early-reaction as illegible — see GPU_TUNING).
     if ((WEDGE_AHEAD > 0.0 || WEDGE_SIDE > 0.0) && s01 > 1e-3) {
       let along = dot(pdS, vhat);
       let perp = max(sqrt(max(dot(pdS, pdS) - along * along, 0.0)), 1e-5);
@@ -1157,31 +1169,184 @@ fn simStep(@builtin(global_invocation_id) gid: vec3u) {
       uNorm = max(sqrt(a * a + p * p), 1e-4);
     }
   }
-  // The "still threatened" band outside the zone (fear keeps fish fleeing
-  // there) shrinks with bite: a crisp predator must not hold a wide halo
-  // open around a resting cursor. v3's 1.4 at bite 0.
   let threatNear = uNorm < 1.4 - 0.4 * bite;
-  // Smoothstep falloff inside the danger zone — used by the escape steering
-  // below and by the crowd-pressure compensation in separation (§5: at 50k
-  // the dense wall around the cleared column would otherwise shove fresh
-  // fish inward through pure separation pressure). Bite moves the ramp's
-  // inner edge out so the outer school is untouched and close fish get the
-  // full bolt: a predator, not a gravity well. smoothstep(0, 1, u) is
-  // u*u*(3-2u), so bite 0 is the reference falloff exactly.
   var predFall = 0.0;
   if (predOn && uNorm < 1.0) {
     predFall = 1.0 - smoothstep(bite, 1.0, uNorm);
   }
-  // Lasting fear keeps the reference sphere's semantics: the wedge's long
-  // forward reach makes fish *evade* an approaching hunter early, but only
-  // genuine proximity marks them (v3 fear = contact). Without this split
-  // the pre-alarmed cohort ahead of a sweep — alarmed but not yet turned —
-  // floods the fear population with cruise-heading fish.
   var fearFall = 0.0;
   if (predOn && uNorm < 1.0) {
-    let uS = uNorm;
-    fearFall = 1.0 - smoothstep(bite, 1.0, uS);
+    fearFall = 1.0 - smoothstep(bite, 1.0, uNorm);
   }
+
+  // ---- Fine collision grid + crowd-dim local density ----
+  // Visits the 9 contiguous X-rows of the toroidal 64×64×32 fine grid once:
+  // - Exact sphere-AABB culling skips cells farther than range from pos.
+  // - Reads spatially-sorted finePos (16B contiguous) instead of dynIn[j].
+  // - Accumulates the separable 3D tent crowd-dim density from the same
+  //   row starts so the vertex shader never reads gridData at all.
+  var nLocal = 0.0;
+  let needCollide = found > 0u && separationW > 0.0 && !threatNear && fearI < 0.999;
+  let needCrowd = U[24].z > 0.0;
+  if (needCollide || needCrowd) {
+    let fc = fineCoord(pos);
+    let fr = clamp(pos * FINE_INV - vec3f(fc), vec3f(0.0), vec3f(1.0));
+    // True iff any cell of i's 3×3×3 neighborhood lies outside the bijective box.
+    let iOuter = any(fc < vec3i(-31, -31, -15)) || any(fc > vec3i(30, 30, 14));
+    let ux = bitcast<u32>(fc.x) & 63u;
+    let uy = bitcast<u32>(fc.y);
+    let uz = bitcast<u32>(fc.z);
+    let noXWrap = ux >= 1u && ux <= 62u;
+
+    let range = min(sepR * PAIR_RANGE, FINE_CELL_SZ);
+    let range2 = range * range;
+    let invRange = 1.0 / range;
+    let rCell = range * FINE_INV;
+    let rCell2 = rCell * rCell;
+
+    let wx = vec3f((1.0 - fr.x) * (1.0 / 1.5), 1.0 - abs(0.5 - fr.x) * (1.0 / 1.5), fr.x * (1.0 / 1.5));
+    let wy = vec3f((1.0 - fr.y) * (1.0 / 1.5), 1.0 - abs(0.5 - fr.y) * (1.0 / 1.5), fr.y * (1.0 / 1.5));
+    let wz = vec3f((1.0 - fr.z) * (1.0 / 1.5), 1.0 - abs(0.5 - fr.z) * (1.0 / 1.5), fr.z * (1.0 / 1.5));
+    var nSum = 0.0;
+
+    let dNeg = fr * fr;
+    let dPos = (vec3f(1.0) - fr) * (vec3f(1.0) - fr);
+
+    for (var oz = -1; oz <= 1; oz++) {
+      let dz2 = select(select(dPos.z, dNeg.z, oz < 0), 0.0, oz == 0);
+      let zCull = !needCollide || dz2 >= rCell2;
+      if (zCull && !needCrowd) { continue; }
+      let wz_o = select(select(wz.z, wz.x, oz < 0), wz.y, oz == 0);
+      let zBits = ((uz + bitcast<u32>(oz)) & 31u) << 12u;
+      for (var oy = -1; oy <= 1; oy++) {
+        let dy2 = select(select(dPos.y, dNeg.y, oy < 0), 0.0, oy == 0);
+        let dyz2 = dz2 + dy2;
+        let rowCollide = !zCull && dyz2 < rCell2;
+        if (!rowCollide && !needCrowd) { continue; }
+        let wy_o = select(select(wy.z, wy.x, oy < 0), wy.y, oy == 0);
+        let rowBase = (((uy + bitcast<u32>(oy)) & 63u) << 6u) | zBits;
+
+        if (noXWrap) {
+          let b = FS_OFF + rowBase + ux;
+          let r0 = gridData[b - 1u];
+          let r1 = gridData[b];
+          let r2 = gridData[b + 1u];
+          let r3 = gridData[b + 2u];
+          let s0 = r0 & COUNT_MASK;
+          let s1 = r1 & COUNT_MASK;
+          let s2 = r2 & COUNT_MASK;
+          let s3 = r3 & COUNT_MASK;
+          if (needCrowd) {
+            if (!iOuter && ((r0 | r1 | r2) & OUTER_BIT) == 0u) {
+              let rowW = wx.x * f32(s1 - s0) + wx.y * f32(s2 - s1) + wx.z * f32(s3 - s2);
+              nSum += (wy_o * wz_o) * rowW;
+            } else {
+              var c0 = f32(s1 - s0);
+              if (iOuter || (r0 & OUTER_BIT) != 0u) { c0 = exactFineCellCount(s0, s1, pos); }
+              var c1 = f32(s2 - s1);
+              if (iOuter || (r1 & OUTER_BIT) != 0u) { c1 = exactFineCellCount(s1, s2, pos); }
+              var c2 = f32(s3 - s2);
+              if (iOuter || (r2 & OUTER_BIT) != 0u) { c2 = exactFineCellCount(s2, s3, pos); }
+              nSum += (wy_o * wz_o) * (wx.x * c0 + wx.y * c1 + wx.z * c2);
+            }
+          }
+          if (rowCollide) {
+            let rem2 = rCell2 - dyz2;
+            let fs = select(s1, s0, dNeg.x < rem2);
+            let fe = select(s2, s3, dPos.x < rem2);
+            for (var k = fs; k < fe; k++) {
+              let d3 = gridPos[k].xyz - pos;
+              let d2 = dot(d3, d3);
+              if (d2 >= range2 || d2 == 0.0) { continue; }
+              let invD = inverseSqrt(max(d2, 1e-8));
+              hardPush -= d3 * (invD - invRange);
+            }
+          }
+        } else {
+          let rem2 = rCell2 - dyz2;
+          let oxLo = select(0, -1, rowCollide && dNeg.x < rem2);
+          let oxHi = select(0, 1, rowCollide && dPos.x < rem2);
+          for (var ox = -1; ox <= 1; ox++) {
+            let cIdx = FS_OFF + (rowBase | ((ux + bitcast<u32>(ox)) & 63u));
+            let rFs = gridData[cIdx];
+            let fs = rFs & COUNT_MASK;
+            let fe = gridData[cIdx + 1u] & COUNT_MASK;
+            if (needCrowd) {
+              let wx_o = select(select(wx.z, wx.x, ox < 0), wx.y, ox == 0);
+              var cnt = f32(fe - fs);
+              if (iOuter || (rFs & OUTER_BIT) != 0u) {
+                cnt = exactFineCellCount(fs, fe, pos);
+              }
+              nSum += (wx_o * wy_o * wz_o) * cnt;
+            }
+            if (rowCollide && ox >= oxLo && ox <= oxHi) {
+              for (var k = fs; k < fe; k++) {
+                let d3 = gridPos[k].xyz - pos;
+                let d2 = dot(d3, d3);
+                if (d2 >= range2 || d2 == 0.0) { continue; }
+                let invD = inverseSqrt(max(d2, 1e-8));
+                hardPush -= d3 * (invD - invRange);
+              }
+            }
+          }
+        }
+      }
+    }
+    hardPush *= PAIR_PUSH;
+    if (needCrowd) {
+      let wSum = (wx.x + wx.y + wx.z) * (wy.x + wy.y + wy.z) * (wz.x + wz.y + wz.z);
+      nLocal = max(0.0, nSum / max(wSum, 1e-6) * 27.0);
+    }
+  }
+
+  // ---- Unpack steering/flow/mode uniforms after the hot neighbor loops ----
+  let timeT = U[0].y;
+  let dirAlign = U[2].x;
+  let dirCoh = U[2].y;
+  let driveW = U[2].z;
+  let dirSpeed = U[2].w;
+  let millF = U[3].x;
+  let gaitRate = U[3].y;
+  let breatheR = U[3].z;
+  let farR = U[3].w;
+  let roam = U[4].xyz;
+  let splashBoost = U[8].x;
+  let igniteRate = U[8].y;
+  let arriveR = U[9].y;
+  let cohesionW = U[9].z;
+  let alignmentW = U[9].w;
+  let maxSpeedBase = U[10].y;
+  let dragF = U[10].z;
+  let energyDecay = U[10].w;
+  let glowK = U[11].z;
+  let refractoryP = U[12].x;
+  let flowStrength = U[12].z;
+  let ft = U[12].w;
+  let kx = U[13].x;
+  let ky = U[13].y;
+  let kz = U[13].z;
+  let swirl = U[13].w;
+  let jitterP = U[14].x;
+  let wanderPull = U[14].y;
+  let returnPull = U[14].z;
+  let repelForce = U[14].w;
+  let fleeForce = U[15].x;
+  let regroup = U[15].y;
+  let containRadius = U[15].z;
+  let gaitP = U[15].w;
+  let dirSep = U[16].x;
+  let shape = U[16].y;
+  let flight = U[16].w;
+  let rally = U[17].x;
+  let herd = U[17].y;
+  let herdGain = U[17].z;
+  let evade = U[17].w;
+  let evadeCen = U[18].xyz;
+  let sheet = U[18].w;
+  let lureSpd = mix(LURE_SPEED_START, LURE_SPEED,
+    smoothstep(${GPU_TUNING.lureGain}, LURE_FAST_AT, lureInterest));
+  let cen = centroid[0].xyz;
+  let herdCen = select(cen, evadeCen, evade > 0.001);
 
   // Flight: fear above 1 - flight keeps a fish bolting even outside the
   // threat band, so a small danger zone sends hit fish (and the neighbors
@@ -1334,7 +1499,6 @@ fn simStep(@builtin(global_invocation_id) gid: vec3u) {
   }
 
   // ---- Mode behaviors ----
-  let rCenter = length(pos);
   if (mode == FLOCK) {
     // Soft anchor plus group recentering, both chasing the roam target.
     // Recenter steers via the *centroid* (HANDOFF §4.4), computed here from
@@ -1380,6 +1544,7 @@ fn simStep(@builtin(global_invocation_id) gid: vec3u) {
       acc.y += (mv2.x / mr) * millF;
     }
   } else if (mode == WANDER) {
+    let rCenter = length(pos);
     modeTimer -= dt;
     acc += wanderDir * (wanderPull * 3.2);
     // Far wall only — wanderers may leave the cloud, not the scene.
@@ -1393,14 +1558,16 @@ fn simStep(@builtin(global_invocation_id) gid: vec3u) {
       modeTimer = 30.0;
     }
   } else if (mode == LURE) {
+    let rCenter = length(pos);
+    let lureThr = 0.06 + 0.6 * fishHash(origId, 11u);
     // Curious: swim over to look and hold off at this fish's own distance,
     // so the lookers gather as a loose knot; the more interest, the closer.
     let toL = lureP - pos;
     let dL = max(length(toL), 1e-4);
-    let stand = (0.6 + LURE_STANDOFF * fishHash(i, 12u)
+    let stand = (0.6 + LURE_STANDOFF * fishHash(origId, 12u)
       + LURE_FAR * (1.0 - min(1.0, lureInterest / LURE_CLOSE))) * U[23].x;
     // A per-fish rhythm in the pace, so the lookers don't move as one.
-    let osc = sin(timeT * (1.2 + 0.8 * fishHash(i, 13u)) + seed * 40.0);
+    let osc = sin(timeT * (1.2 + 0.8 * fishHash(origId, 13u)) + seed * 40.0);
     let push = 0.7 + 0.3 * smoothstep(-0.6, 0.3, osc);
     let want = clamp((dL - stand) / 1.5, -1.0, 1.0) * push
       * maxSpeedBase * spdF * lureSpd;
@@ -1490,8 +1657,8 @@ fn simStep(@builtin(global_invocation_id) gid: vec3u) {
       // Fast movement excites the swarm → cascades bursting away from the
       // predator's bow like a wake.
       if (igniteRate > 0.05 && !fired && refract <= 0.0) {
-        if (rnd(i, 50u) < igniteRate * fall * dt) {
-          tryIgnite(i, 51u, false, lead, 1.0, pos, kickP,
+        if (rnd(origId, 50u) < igniteRate * fall * dt) {
+          tryIgnite(origId, 51u, false, lead, 1.0, pos, kickP,
             &energy, &fired, &refract, &pulse, &pulseSign, &vel, &glow);
         }
       }
@@ -1563,7 +1730,7 @@ fn simStep(@builtin(global_invocation_id) gid: vec3u) {
     }
     let crest = before > 0.5 * duration && gaitClock <= 0.5 * duration;
     if (gaitClock <= 0.0) {
-      gaitClock = 0.35 + rnd(i, 60u) * 1.1 + select(0.0, gaitClock, swim);
+      gaitClock = 0.35 + rnd(origId, 60u) * 1.1 + select(0.0, gaitClock, swim);
     }
     if (stroke > 0.0) {
       let sp = length(vel);
@@ -1611,17 +1778,21 @@ fn simStep(@builtin(global_invocation_id) gid: vec3u) {
     refract = refractoryP;
   }
 
-  if (mode == LURE) { atomicAdd(&lureCount[2], 1u); }
+  if (lureInterest > 0.0 && mode == LURE) { atomicAdd(&lureCount[2], 1u); }
 
-  // ---- Write back ----
-  dynOut[i] = Dyn(
+  // ---- Write back in fine-grid spatial order (coalesced writes + spatial next frame) ----
+  hotOut[gid.x] = Hot(
     vec4f(pos, energy),
     vec4f(vel, fearI),
-    vec4f(pulse, pulseSign),
+    hotIn[i].colorSize,
+    vec2f(glow, seed),
+    packFlagsCrowd(mode, fired, nLocal),
+    origId,
   );
-  selfB[i] = SelfState(
-    vec4f(glow, refract, gaitClock, modeTimer),
-    vec4f(wanderDir, packFlags(mode, fired)),
+  coldOut[gid.x] = Cold(
+    vec4f(pulse, pulseSign),
+    vec4f(refract, gaitClock, modeTimer, spdF),
+    vec4f(wanderDir, social),
   );
 }
 `;

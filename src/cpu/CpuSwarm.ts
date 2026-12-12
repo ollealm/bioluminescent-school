@@ -68,6 +68,8 @@ export function createCpuApp(
     // devices, so that third is worth keeping.
     antialias: false,
     alpha: true,
+    depth: false,
+    stencil: false,
     powerPreference: "high-performance",
   });
   renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));

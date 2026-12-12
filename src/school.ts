@@ -32,6 +32,8 @@ import type { Snapshot, SwarmSystem } from "./system";
 interface App {
   system: SwarmSystem;
   render: () => void;
+  /** Single-submit sim + render when supported (GPU backend). */
+  stepAndRender?: (dt: number) => void;
   /** Per-stage GPU timing (GPU backend only), for `__stages()`. */
   profile?: (opts?: ProfileOptions) => Promise<StageReport>;
   resize: (width: number, height: number, dpr: number) => void;
@@ -348,9 +350,13 @@ function body(now: number): void {
   if (pauseDepth > 0 || !live) return;
 
   const t0 = performance.now();
-  live.system.update(dt);
+  if (live.application.stepAndRender) {
+    live.application.stepAndRender(dt);
+  } else {
+    live.system.update(dt);
+    live.application.render();
+  }
   const updateMs = performance.now() - t0;
-  live.application.render();
   live.governor?.tick(rawMs, updateMs);
 
   frames++;
@@ -392,6 +398,14 @@ function frame(now: number): void {
 // backend at call time.
 Object.assign(window as object, {
   __render: () => live?.application.render(),
+  __stepAndRender: (dt = 1 / 60) => {
+    if (!live) return;
+    if (live.application.stepAndRender) live.application.stepAndRender(dt);
+    else {
+      live.system.update(dt);
+      live.application.render();
+    }
+  },
   harness: async (opts?: object) => {
     if (!live) throw new Error("no live backend (re-mounting?)");
     const { runHarness } = await import("./harness");
