@@ -1,6 +1,6 @@
 # bioluminescent school
 
-A living school of 25,000 bioluminescent, fish-like particles, simulated
+A living school of 50,000 bioluminescent, fish-like particles, simulated
 entirely in WebGPU compute and drawn as in-hue light: it travels, turns,
 mills, startles and collapses in on itself without any input. It is the
 background of [olle.work](https://olle.work), and your cursor is the
@@ -36,7 +36,7 @@ npm run build      # static bundle in dist/
 The package ships as TypeScript source, for Vite. Install it from a tag:
 
 ```
-npm install github:ollealm/bioluminescent-school#v4.6.0
+npm install github:ollealm/bioluminescent-school#v4.7.0
 ```
 
 ```ts
@@ -84,8 +84,8 @@ the CPU fallback.
   to compare the original motion and glow without restarting the school.
 - URL parameters: `?feel=<name>` boots a feel (default `olle-work`, the
   shipped one; `site-default` is the v3 state), `?backend=cpu` forces the
-  fallback, `?count=N` sets the particle count (default 25,000 on
-  desktop, 20,000 on touch devices). The CPU fallback uses 2,500 and
+  fallback, `?count=N` sets the particle count (default 50,000 on
+  desktop, 25,000 on touch devices). The CPU fallback uses 2,500 and
   2,200 respectively with the shipped feel and ignores overrides above
   8,000. The governor still steps the count down on a slow device.
   `?governOff` turns the governor off and pins the count,
